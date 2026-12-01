@@ -66,6 +66,69 @@ class MarketIntelligenceReport:
     reasons: tuple[str, ...]
     locked_symbols: tuple[str, ...] = ()
     unlocked_symbols: tuple[str, ...] = ()
+    swing_approved_symbols: tuple[str, ...] = ()
+
+
+def evaluate_swing_uptrend(
+    symbol: str,
+    daily_candles: Sequence[Candle],
+) -> tuple[bool, tuple[str, ...]]:
+    """Verify strict 4-part daily uptrend criteria for high-allocation SWING slots.
+
+    Args:
+        symbol: Trading pair identifier such as WIFUSDT or NEARUSDT.
+        daily_candles: Chronological daily (1d) candles for the symbol.
+
+    Returns:
+        Tuple of (is_approved, tuple of Spanish diagnostic reasons).
+    """
+    clean_asset = symbol[:-4] if symbol.upper().endswith("USDT") else symbol.upper()
+    if len(daily_candles) < 20:
+        return (
+            False,
+            (
+                f"Datos diarios insuficientes para validar tendencia SWING en "
+                f"{clean_asset}",
+            ),
+        )
+
+    ordered = sorted(daily_candles, key=lambda c: c.open_time)
+    closes = pd.Series([float(c.close_price) for c in ordered], dtype=float)
+    lows = [float(c.low_price) for c in ordered]
+    ema10_series = compute_ema(closes, 10)
+    ema20_series = compute_ema(closes, 20)
+
+    last_close = float(closes.iloc[-1])
+    ema10_now = float(ema10_series.iloc[-1])
+    ema10_3d_ago = float(ema10_series.iloc[-4])
+    ema20_now = float(ema20_series.iloc[-1])
+
+    recent_3d_low = min(lows[-3:])
+    prior_14d_low = min(lows[-17:-3])
+    has_higher_low = recent_3d_low > prior_14d_low
+    above_ema10 = last_close > ema10_now
+    above_ema20 = last_close > ema20_now
+    rising_ema10 = ema10_now > ema10_3d_ago
+
+    if has_higher_low and above_ema10 and above_ema20 and rising_ema10:
+        return (
+            True,
+            (
+                f"Tendencia alcista SWING confirmada en {clean_asset} "
+                "(3d sin caidas, sobre EMA10 y EMA20, pendiente EMA10 positiva)",
+            ),
+        )
+
+    missing: list[str] = []
+    if not has_higher_low:
+        missing.append(f"{clean_asset} sin minimo ascendente de 3 dias")
+    if not above_ema10:
+        missing.append(f"{clean_asset} debajo de EMA10 diaria")
+    if not above_ema20:
+        missing.append(f"{clean_asset} debajo de EMA20 diaria")
+    if not rising_ema10:
+        missing.append(f"EMA10 diaria de {clean_asset} en pendiente bajista")
+    return (False, tuple(missing))
 
 
 def evaluate_symbol_stabilization(
@@ -321,10 +384,17 @@ def format_market_intelligence_log(report: MarketIntelligenceReport) -> str:
             sym[:-4] if sym.endswith("USDT") else sym
             for sym in report.unlocked_symbols
         )
+        swing_tags = ",".join(
+            sym[:-4] if sym.endswith("USDT") else sym
+            for sym in report.swing_approved_symbols
+        )
         open_display = open_tags if open_tags else "NONE"
+        swing_display = swing_tags if swing_tags else "NONE"
         universe_lock_segment = (
             f" open_3d_lock={len(report.unlocked_symbols)}/{total_tracked}"
             f"[{open_display}]"
+            f" swing_uptrend={len(report.swing_approved_symbols)}/{total_tracked}"
+            f"[{swing_display}]"
         )
     return (
         f"btc_lock={report.btc_lock_state.value} risk={report.risk_level.value} "
@@ -581,6 +651,7 @@ class MarketIntelligenceService:
         )
         locked_list: list[str] = []
         unlocked_list: list[str] = []
+        swing_approved_list: list[str] = []
 
         for idx, sym in enumerate(self._tracked_symbols):
             sym_daily: list[Candle] = []
@@ -605,6 +676,9 @@ class MarketIntelligenceService:
                 locked_list.append(sym)
             else:
                 unlocked_list.append(sym)
+                is_swing_ok, _ = evaluate_swing_uptrend(sym, sym_daily)
+                if is_swing_ok:
+                    swing_approved_list.append(sym)
             if (
                 idx + 1 < len(self._tracked_symbols)
                 and self._daily_candles_by_symbol_fetcher is None
@@ -651,6 +725,7 @@ class MarketIntelligenceService:
             reasons=btc_reasons,
             locked_symbols=tuple(sorted(locked_list)),
             unlocked_symbols=tuple(sorted(unlocked_list)),
+            swing_approved_symbols=tuple(sorted(swing_approved_list)),
         )
         self._last_report = report
         return report

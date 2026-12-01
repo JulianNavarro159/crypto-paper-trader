@@ -622,6 +622,7 @@ class PaperTradingEngine:
         }
         self._buy_blocked_symbols: set[str] = set()
         self._swing_candidate_symbols: set[str] = set()
+        self._effective_max_concurrent_positions: int | None = None
         loaded_positions = self._ledger.fetch_all_open_positions()
         self._open_positions: dict[str, Position] = {
             pos.symbol.upper(): pos for pos in loaded_positions
@@ -759,6 +760,35 @@ class PaperTradingEngine:
             if sym.upper() not in self._buy_blocked_symbols
         }
 
+    def set_effective_max_concurrent_positions(self, limit: int | None) -> None:
+        """Override active concurrent slot cap dynamically for panic cash reserves.
+
+        Args:
+            limit: Maximum concurrent open positions allowed, or None for config cap.
+        """
+        self._effective_max_concurrent_positions = (
+            max(1, limit) if limit is not None else None
+        )
+
+    def _active_max_concurrent_positions(self) -> int:
+        """Return active slot limit respecting dynamic panic cash reserve cap."""
+        base_limit = max(1, self._risk_config.max_concurrent_positions)
+        if self._effective_max_concurrent_positions is None:
+            return base_limit
+        return max(1, min(base_limit, self._effective_max_concurrent_positions))
+
+    def _is_stale_for_breakeven_escape(
+        self, pos: Position, timestamp: datetime
+    ) -> bool:
+        """Return True when a position is eligible for fee-covered breakeven escape."""
+        stale_hours = self._risk_config.stale_breakeven_hours
+        if stale_hours <= 0.0:
+            return False
+        age_seconds = (timestamp - pos.opened_at).total_seconds()
+        if age_seconds < (stale_hours * 3600.0):
+            return False
+        return True
+
     def _count_positions_by_role(self) -> tuple[int, int]:
         """Return counts of currently open (SWING, SCALP) positions."""
         swing_count = sum(
@@ -841,7 +871,7 @@ class PaperTradingEngine:
         if upper_sym in self._open_positions:
             return None
 
-        max_slots = max(1, self._risk_config.max_concurrent_positions)
+        max_slots = self._active_max_concurrent_positions()
         if self._open_positions and not self._risk_config.allow_secondary_symbol_slot:
             return None
         if len(self._open_positions) >= max_slots:
@@ -869,15 +899,29 @@ class PaperTradingEngine:
         excluded_swing = {
             sym.upper() for sym in self._risk_config.swing_excluded_symbols
         }
-        is_swing_candidate = upper_sym not in excluded_swing and (
-            not self._swing_candidate_symbols
-            or upper_sym in self._swing_candidate_symbols
-        )
+        if self._risk_config.require_strict_swing_uptrend:
+            swing_has_candidates = bool(self._swing_candidate_symbols)
+            is_swing_candidate = (
+                swing_has_candidates
+                and upper_sym in self._swing_candidate_symbols
+                and upper_sym not in excluded_swing
+            )
+        else:
+            swing_has_candidates = True
+            is_swing_candidate = upper_sym not in excluded_swing and (
+                not self._swing_candidate_symbols
+                or upper_sym in self._swing_candidate_symbols
+            )
         if open_swing < swing_limit and is_swing_candidate:
             return SlotRole.SWING
 
-        if open_scalp < scalp_limit:
-            remaining_swings = max(0, swing_limit - open_swing)
+        effective_scalp_limit = (
+            max_slots if not swing_has_candidates else scalp_limit
+        )
+        if open_scalp < effective_scalp_limit:
+            remaining_swings = (
+                max(0, swing_limit - open_swing) if swing_has_candidates else 0
+            )
             if remaining_swings == 0:
                 return SlotRole.SCALP
             total_equity = self._estimated_total_equity_usdt()
@@ -898,8 +942,16 @@ class PaperTradingEngine:
         """Calculate asymmetric USDT budget for a SWING or SCALP slot."""
         min_notional = self._exchange_config.min_notional_usdt
         min_safe_slot = min_notional + 0.75
-        max_slots = max(1, self._risk_config.max_concurrent_positions)
-        swing_limit = min(self._risk_config.swing_slot_count, max_slots)
+        max_slots = self._active_max_concurrent_positions()
+        strict_no_swing = (
+            self._risk_config.require_strict_swing_uptrend
+            and not self._swing_candidate_symbols
+        )
+        swing_limit = (
+            0
+            if strict_no_swing
+            else min(self._risk_config.swing_slot_count, max_slots)
+        )
         scalp_limit = max(0, max_slots - swing_limit)
         open_swing, open_scalp = self._count_positions_by_role()
         total_equity = self._estimated_total_equity_usdt()
@@ -954,9 +1006,7 @@ class PaperTradingEngine:
             return True
         if not self._risk_config.allow_secondary_symbol_slot:
             return False
-        if len(self._open_positions) >= max(
-            1, self._risk_config.max_concurrent_positions
-        ):
+        if len(self._open_positions) >= self._active_max_concurrent_positions():
             return False
         min_required_cash = self._exchange_config.min_notional_usdt + 0.50
         return self._available_cash_usdt >= min_required_cash
@@ -1103,6 +1153,16 @@ class PaperTradingEngine:
                         symbol=pos.symbol,
                     )
 
+                if self._is_stale_for_breakeven_escape(pos, timestamp):
+                    breakeven_floor = self._compute_breakeven_floor_price(pos)
+                    if current_price >= breakeven_floor:
+                        return self._close_active_position(
+                            exit_price=current_price,
+                            timestamp=timestamp,
+                            reason=ExitReason.BREAKEVEN_RECOVERY.value,
+                            symbol=pos.symbol,
+                        )
+
                 return None
 
             effective_floor = max(pos.stop_loss_price, safety_floor)
@@ -1153,7 +1213,26 @@ class PaperTradingEngine:
                         reason=ExitReason.TRAILING_STOP.value,
                         symbol=pos.symbol,
                     )
+                if self._is_stale_for_breakeven_escape(pos, timestamp):
+                    breakeven_floor = self._compute_breakeven_floor_price(pos)
+                    if current_price >= breakeven_floor:
+                        return self._close_active_position(
+                            exit_price=current_price,
+                            timestamp=timestamp,
+                            reason=ExitReason.BREAKEVEN_RECOVERY.value,
+                            symbol=pos.symbol,
+                        )
                 return None
+
+            if self._is_stale_for_breakeven_escape(pos, timestamp):
+                breakeven_floor = self._compute_breakeven_floor_price(pos)
+                if current_price >= breakeven_floor:
+                    return self._close_active_position(
+                        exit_price=current_price,
+                        timestamp=timestamp,
+                        reason=ExitReason.BREAKEVEN_RECOVERY.value,
+                        symbol=pos.symbol,
+                    )
 
             if current_price < effective_floor:
                 return None
@@ -1422,13 +1501,24 @@ class PaperTradingEngine:
                             reason=ExitReason.SIGNAL_REVERSAL.value,
                             symbol=target_pos.symbol,
                         )
-                    if self._risk_config.enable_drawdown_breakeven_escape:
+                    if (
+                        self._risk_config.enable_drawdown_breakeven_escape
+                        or self._is_stale_for_breakeven_escape(
+                            target_pos, signal.evaluated_at
+                        )
+                    ):
                         trigger_low = target_pos.entry_price * (
                             1.0 - self._risk_config.drawdown_escape_trigger_ratio
                         )
-                        if (
-                            0.0 < target_pos.trough_price <= trigger_low
-                            and signal.reference_price >= safety_floor
+                        is_stale = self._is_stale_for_breakeven_escape(
+                            target_pos, signal.evaluated_at
+                        )
+                        is_deep_recovery = 0.0 < target_pos.trough_price <= trigger_low
+                        breakeven_floor = self._compute_breakeven_floor_price(
+                            target_pos
+                        )
+                        if (is_stale or is_deep_recovery) and (
+                            signal.reference_price >= breakeven_floor
                         ):
                             return self._close_active_position(
                                 exit_price=signal.reference_price,
@@ -1467,14 +1557,22 @@ class PaperTradingEngine:
                         reason=ExitReason.SIGNAL_REVERSAL.value,
                         symbol=target_pos.symbol,
                     )
-                if self._risk_config.enable_drawdown_breakeven_escape:
+                if (
+                    self._risk_config.enable_drawdown_breakeven_escape
+                    or self._is_stale_for_breakeven_escape(
+                        target_pos, signal.evaluated_at
+                    )
+                ):
                     trigger_low = target_pos.entry_price * (
                         1.0 - self._risk_config.drawdown_escape_trigger_ratio
                     )
+                    is_stale = self._is_stale_for_breakeven_escape(
+                        target_pos, signal.evaluated_at
+                    )
+                    is_deep_recovery = 0.0 < target_pos.trough_price <= trigger_low
                     breakeven_floor = self._compute_breakeven_floor_price(target_pos)
-                    if (
-                        0.0 < target_pos.trough_price <= trigger_low
-                        and signal.reference_price >= breakeven_floor
+                    if (is_stale or is_deep_recovery) and (
+                        signal.reference_price >= breakeven_floor
                     ):
                         return self._close_active_position(
                             exit_price=signal.reference_price,

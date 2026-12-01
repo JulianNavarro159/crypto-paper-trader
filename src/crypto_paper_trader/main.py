@@ -63,7 +63,7 @@ from crypto_paper_trader.scanner import (
 from crypto_paper_trader.strategy import evaluate_macro_regime
 
 logger = logging.getLogger(__name__)
-DEFAULT_FULL_RESET_BEFORE_EPOCH_MS = 1_795_189_680_000
+DEFAULT_FULL_RESET_BEFORE_EPOCH_MS = 1_795_708_080_000
 
 
 def configure_structured_logging(level: int = logging.INFO) -> None:
@@ -353,9 +353,16 @@ def _build_heartbeat_intel_summary(
             for sym in report.unlocked_symbols
         )
         open_display = open_names if open_names else "Ninguna aun"
+        swing_names = ", ".join(
+            sym[:-4] if sym.endswith("USDT") else sym
+            for sym in report.swing_approved_symbols
+        )
+        swing_display = swing_names if swing_names else "Ninguna"
         universe_line = (
             f"\nCandado 3 dias (universo): {len(report.unlocked_symbols)}/"
             f"{total_tracked} habilitadas ({open_display})"
+            f"\nSWING alcista (EMA10+EMA20): {len(report.swing_approved_symbols)}/"
+            f"{total_tracked} ({swing_display})"
         )
     return (
         f"Investigacion de mercado: Clima {report.risk_level.value} "
@@ -514,7 +521,12 @@ async def run_application(args: argparse.Namespace) -> None:
             enable_anti_trap_24h_filter=True,
             max_24h_range_position_ratio=0.72,
             enable_universal_3d_stabilization_lock=True,
-            enable_drawdown_breakeven_escape=False,
+            require_strict_swing_uptrend=True,
+            stale_breakeven_hours=24.0,
+            enable_panic_cash_reserve=True,
+            panic_reserve_fear_greed_threshold=25,
+            enable_drawdown_breakeven_escape=True,
+            drawdown_escape_trigger_ratio=0.020,
             full_reset_before_epoch_ms=reset_cutoff_ms,
             btc_buy_lock_mode=btc_lock_mode,
             btc_lock_strict_mode=btc_lock_strict,
@@ -769,6 +781,12 @@ async def run_application(args: argparse.Namespace) -> None:
                 max_symbols=5,
                 excluded_symbols=config.risk.swing_excluded_symbols,
             )
+            if config.risk.require_strict_swing_uptrend:
+                strict_initial = {
+                    sym.upper()
+                    for sym in latest_intel_report.swing_approved_symbols
+                }
+                initial_swing_candidates = initial_swing_candidates & strict_initial
             pick_pool = filtered_rankings or rankings
             if pick_pool:
                 non_held = [
@@ -993,14 +1011,21 @@ async def run_application(args: argparse.Namespace) -> None:
                             filtered_rankings or rankings, max_symbols=8
                         )
                     )
-                    orchestrator.set_swing_candidate_symbols(
-                        select_swing_candidate_symbols(
-                            rankings=rankings,
-                            blocked_symbols=blocked_rescan,
-                            max_symbols=5,
-                            excluded_symbols=config.risk.swing_excluded_symbols,
-                        )
+                    rescan_swing_candidates = select_swing_candidate_symbols(
+                        rankings=rankings,
+                        blocked_symbols=blocked_rescan,
+                        max_symbols=5,
+                        excluded_symbols=config.risk.swing_excluded_symbols,
                     )
+                    if config.risk.require_strict_swing_uptrend:
+                        strict_rescan = {
+                            sym.upper()
+                            for sym in latest_intel_report.swing_approved_symbols
+                        }
+                        rescan_swing_candidates = (
+                            rescan_swing_candidates & strict_rescan
+                        )
+                    orchestrator.set_swing_candidate_symbols(rescan_swing_candidates)
                     for sym_candles in universe_candles.values():
                         for seed_candle in sym_candles:
                             orchestrator._upsert_candle(seed_candle)

@@ -3953,3 +3953,305 @@ def test_anti_trap_24h_filter_stagger_and_held_buy_silence(
             assert engine.has_position("XRPUSDT") is True
         finally:
             ledger.close()
+
+
+def test_strict_swing_uptrend_rejects_near_bounce_and_approves_true_uptrend() -> None:
+    """Verify evaluate_swing_uptrend rejects EMA20/slope failures and passes uptrend."""
+    from crypto_paper_trader.market_intelligence import evaluate_swing_uptrend
+
+    near_closes = [3.60 - (idx * 0.03) for idx in range(18)] + [
+        3.02,
+        3.04,
+        3.08,
+        3.11,
+        3.14,
+    ]
+    near_lows = [p - 0.04 for p in near_closes]
+    near_lows[15] = 2.85
+    near_lows[-3:] = [3.04, 3.07, 3.10]
+    near_candles = [
+        replace(c, symbol="NEARUSDT")
+        for c in _build_daily_btc_series(near_closes, near_lows)
+    ]
+    is_near_ok, near_reasons = evaluate_swing_uptrend("NEARUSDT", near_candles)
+    assert is_near_ok is False
+    assert any("EMA20" in r or "pendiente" in r for r in near_reasons)
+
+    wif_closes = [0.16 - (idx * 0.0025) for idx in range(15)] + [
+        0.125,
+        0.128,
+        0.131,
+        0.134,
+        0.137,
+        0.139,
+        0.141,
+        0.143,
+    ]
+    wif_lows = [p - 0.003 for p in wif_closes]
+    wif_lows[12] = 0.115
+    wif_lows[-3:] = [0.135, 0.137, 0.139]
+    wif_candles = [
+        replace(c, symbol="WIFUSDT")
+        for c in _build_daily_btc_series(wif_closes, wif_lows)
+    ]
+    is_wif_ok, wif_reasons = evaluate_swing_uptrend("WIFUSDT", wif_candles)
+    assert is_wif_ok is True
+    assert "SWING" in wif_reasons[0]
+
+
+def test_stale_breakeven_24h_escape_and_strict_no_swing_scalp_rotation() -> None:
+    """Verify 24h stale breakeven escape and SCALP rotation when no SWING qualifies."""
+    from crypto_paper_trader.domain import Position, SlotRole
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "stale_escape.db"
+        ledger = LedgerRepository(db_path=db_path)
+        try:
+            t0 = datetime(2026, 11, 29, 10, 0, tzinfo=timezone.utc)
+            risk_cfg = RiskConfig.spot_dual_scalp_and_swing(
+                scalp_target_net_profit_usdt=0.030,
+                swing_target_net_profit_usdt=0.55,
+                max_concurrent_positions=3,
+                require_strict_swing_uptrend=True,
+                stale_breakeven_hours=24.0,
+                enable_drawdown_breakeven_escape=True,
+                drawdown_escape_trigger_ratio=0.020,
+            )
+            stale_pos = Position(
+                position_id="pos-stale-1",
+                symbol="NEARUSDT",
+                opened_at=t0 - timedelta(hours=25),
+                entry_price=3.1120,
+                quantity=3.70,
+                notional_usdt=11.5144,
+                entry_fee_usdt=0.0115,
+                stop_loss_price=3.1190,
+                take_profit_price=3.2686,
+                peak_price=3.1200,
+                slot_role=SlotRole.SWING,
+                target_net_profit_usdt=0.55,
+                trough_price=3.0400,
+            )
+            ledger.save_open_position_for_symbol(stale_pos)
+
+            engine = PaperTradingEngine(
+                capital_config=CapitalConfig(
+                    initial_capital_cop=92_600.0, cop_per_usdt_rate=3_485.0
+                ),
+                exchange_config=ExchangeConfig(symbol="SOLUSDT", taker_fee_rate=0.001),
+                risk_config=risk_cfg,
+                ledger=ledger,
+            )
+            engine.set_swing_candidate_symbols(set())
+
+            assert engine.resolve_next_slot_role("SOLUSDT") == SlotRole.SCALP
+
+            assert (
+                engine.evaluate_protective_exits(
+                    current_price=3.1100,
+                    timestamp=t0,
+                    symbol="NEARUSDT",
+                )
+                is None
+            )
+
+            esc_exec = engine.evaluate_protective_exits(
+                current_price=3.1210,
+                timestamp=t0 + timedelta(minutes=5),
+                symbol="NEARUSDT",
+            )
+            assert esc_exec is not None
+            assert esc_exec.reason == ExitReason.BREAKEVEN_RECOVERY.value
+            assert esc_exec.realized_pnl_usdt >= 0.0
+            assert engine.has_position("NEARUSDT") is False
+        finally:
+            ledger.close()
+
+
+def test_panic_cash_reserve_caps_slots_and_restores_on_recovery() -> None:
+    """Verify Fear & Greed <= 25 caps concurrent slots to 2 and restores to 3."""
+    from crypto_paper_trader.market_intelligence import (
+        BtcLockState,
+        MarketIntelligenceReport,
+        MarketRiskLevel,
+    )
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "panic_reserve.db"
+        ledger = LedgerRepository(db_path=db_path)
+        try:
+            cfg = TradingSystemConfig(
+                capital=CapitalConfig(
+                    initial_capital_cop=92_600.0, cop_per_usdt_rate=3_485.0
+                ),
+                risk=RiskConfig.spot_dual_scalp_and_swing(
+                    max_concurrent_positions=3,
+                    require_strict_swing_uptrend=True,
+                    enable_panic_cash_reserve=True,
+                    panic_reserve_fear_greed_threshold=25,
+                ),
+                ledger_db_path=db_path,
+            )
+            engine = PaperTradingEngine(
+                capital_config=cfg.capital,
+                exchange_config=cfg.exchange,
+                risk_config=cfg.risk,
+                ledger=ledger,
+            )
+            provider = BinanceMarketDataClient(
+                config=cfg.exchange, symbols=("DOGEUSDT", "SOLUSDT", "WIFUSDT")
+            )
+            orch = RealTimeTradingOrchestrator(
+                config=cfg,
+                market_data_provider=provider,
+                trading_engine=engine,
+                multi_symbol_mode=True,
+            )
+
+            t0 = datetime(2026, 11, 30, 18, 0, tzinfo=timezone.utc)
+            panic_report = MarketIntelligenceReport(
+                evaluated_at=t0,
+                btc_lock_state=BtcLockState.LOCKED,
+                risk_level=MarketRiskLevel.CAUTION,
+                btc_price=59_600.0,
+                btc_daily_ema10=60_750.0,
+                btc_daily_ema20=63_530.0,
+                btc_change_24h_pct=-0.6,
+                fear_greed_value=19,
+                global_market_cap_change_24h_pct=-3.2,
+                universe_breadth_pct=85.0,
+                reasons=("BTC debajo de EMA10",),
+                locked_symbols=("BTCUSDT",),
+                unlocked_symbols=("DOGEUSDT", "SOLUSDT", "WIFUSDT"),
+                swing_approved_symbols=("WIFUSDT",),
+            )
+            orch.set_market_intelligence(panic_report)
+
+            for idx, sym in enumerate(("WIFUSDT", "DOGEUSDT")):
+                ref_p = 10.0 + idx
+                sig = MarketSignal(
+                    symbol=sym,
+                    evaluated_at=t0 + timedelta(minutes=idx),
+                    signal_type=SignalType.BUY,
+                    reference_price=ref_p,
+                    stop_loss_price=ref_p * 0.98,
+                    take_profit_price=ref_p * 1.02,
+                    atr_value=0.05,
+                    rsi_value=45.0,
+                    fast_ema=ref_p,
+                    slow_ema=ref_p * 0.99,
+                )
+                assert engine.process_signal(sig) is not None
+
+            assert len(engine.active_positions) == 2
+            assert engine.can_open_position_for_symbol("SOLUSDT") is False
+
+            calm_report = replace(
+                panic_report,
+                risk_level=MarketRiskLevel.NEUTRAL,
+                fear_greed_value=42,
+            )
+            orch.set_market_intelligence(calm_report)
+            assert engine.can_open_position_for_symbol("SOLUSDT") is True
+        finally:
+            ledger.close()
+
+
+def test_surgical_reset_cutoff_liquidates_nov23_eth_avax_and_protects_near() -> None:
+    """Verify Nov 26 surgical cutoff sells Nov 23 ETH/AVAX and keeps Nov 27 NEAR."""
+    from crypto_paper_trader.live_exchange import BinanceSpotAuthenticatedClient
+    from crypto_paper_trader.main import DEFAULT_FULL_RESET_BEFORE_EPOCH_MS
+
+    assert DEFAULT_FULL_RESET_BEFORE_EPOCH_MS == 1_795_708_080_000
+
+    class SurgicalResetStubClient(BinanceSpotAuthenticatedClient):
+        def __init__(self) -> None:
+            super().__init__(
+                config=ExchangeConfig(),
+                api_key="test_key",
+                api_secret="test_secret",
+            )
+            self.sold_orders: list[tuple[str, float, str]] = []
+            self._balances = {
+                "USDT": 0.62,
+                "ETH": 0.0043,
+                "AVAX": 1.07,
+                "NEAR": 3.70,
+                "BNB": 0.0005768,
+            }
+
+        def _request_with_failover(
+            self, method: str, path: str, params: dict[str, object]
+        ) -> dict[str, object]:
+            if path == "/api/v3/account":
+                return {
+                    "balances": [
+                        {"asset": k, "free": str(v)}
+                        for k, v in self._balances.items()
+                    ]
+                }
+            if path == "/api/v3/myTrades":
+                sym = str(params.get("symbol", ""))
+                trade_map = {
+                    "ETHUSDT": [
+                        {
+                            "id": 1,
+                            "orderId": 11,
+                            "price": "1744.30",
+                            "qty": "0.0043",
+                            "time": 1_795_460_492_000,
+                            "isBuyer": True,
+                        }
+                    ],
+                    "AVAXUSDT": [
+                        {
+                            "id": 2,
+                            "orderId": 22,
+                            "price": "6.8140",
+                            "qty": "1.07",
+                            "time": 1_795_495_738_000,
+                            "isBuyer": True,
+                        }
+                    ],
+                    "NEARUSDT": [
+                        {
+                            "id": 3,
+                            "orderId": 33,
+                            "price": "3.1120",
+                            "qty": "3.70",
+                            "time": 1_795_762_965_000,
+                            "isBuyer": True,
+                        }
+                    ],
+                }
+                return {"result": trade_map.get(sym, [])}
+            return {}
+
+        def fetch_symbol_step_size(self, symbol: str) -> str:
+            return {"ETHUSDT": "0.00010000", "AVAXUSDT": "0.01000000"}.get(
+                symbol, "0.10000000"
+            )
+
+        def fetch_latest_spot_price(self, symbol: str) -> float:
+            return {"ETHUSDT": 1664.93, "AVAXUSDT": 6.585, "NEARUSDT": 3.138}.get(
+                symbol, 0.0
+            )
+
+        def place_market_sell_by_quantity(
+            self, symbol: str, quantity: float, client_order_id: str
+        ) -> dict[str, object]:
+            self.sold_orders.append((symbol, quantity, client_order_id))
+            price = self.fetch_latest_spot_price(symbol)
+            return {
+                "executedQty": f"{quantity:.8f}",
+                "cummulativeQuoteQty": f"{quantity * price:.6f}",
+            }
+
+    stub = SurgicalResetStubClient()
+    liquidated = stub.liquidate_pre_cutoff_spot_holdings(
+        universe_symbols=("ETHUSDT", "AVAXUSDT", "NEARUSDT"),
+        cutoff_epoch_ms=DEFAULT_FULL_RESET_BEFORE_EPOCH_MS,
+    )
+    sold_syms = {rec["symbol"] for rec in liquidated}
+    assert sold_syms == {"ETHUSDT", "AVAXUSDT"}
+    assert "NEARUSDT" not in sold_syms

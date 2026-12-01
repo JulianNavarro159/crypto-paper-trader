@@ -612,10 +612,17 @@ def format_market_intelligence_alert(report: MarketIntelligenceReport) -> str:
             if open_names
             else "En observacion (esperando 2da confirmacion)"
         )
+        swing_names = ", ".join(
+            sym[:-4] if sym.endswith("USDT") else sym
+            for sym in report.swing_approved_symbols
+        )
+        swing_display = swing_names if swing_names else "Ninguna por ahora"
         universe_lock_line = (
             f"\nCandado 3 dias sin caidas (todas las monedas): "
             f"{len(report.unlocked_symbols)}/{total_tracked} habilitadas "
             f"({open_display})"
+            f"\nAprobadas para SWING alcista (EMA10+EMA20): "
+            f"{len(report.swing_approved_symbols)}/{total_tracked} ({swing_display})"
         )
     return (
         "INVESTIGACION DEL MERCADO CRIPTO\n"

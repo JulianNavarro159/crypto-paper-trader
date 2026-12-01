@@ -182,6 +182,10 @@ class RiskConfig:
     enable_anti_trap_24h_filter: bool = False
     max_24h_range_position_ratio: float = 0.72
     enable_universal_3d_stabilization_lock: bool = False
+    require_strict_swing_uptrend: bool = False
+    stale_breakeven_hours: float = 0.0
+    enable_panic_cash_reserve: bool = False
+    panic_reserve_fear_greed_threshold: int = 25
 
     @classmethod
     def spot_no_loss_micro_profit(
@@ -307,7 +311,12 @@ class RiskConfig:
         enable_anti_trap_24h_filter: bool = False,
         max_24h_range_position_ratio: float = 0.72,
         enable_universal_3d_stabilization_lock: bool = False,
+        require_strict_swing_uptrend: bool = False,
+        stale_breakeven_hours: float = 0.0,
+        enable_panic_cash_reserve: bool = False,
+        panic_reserve_fear_greed_threshold: int = 25,
         enable_drawdown_breakeven_escape: bool = False,
+        drawdown_escape_trigger_ratio: float = 0.030,
         full_reset_before_epoch_ms: int = 0,
         btc_buy_lock_mode: str = "AUTO",
         btc_lock_strict_mode: bool = False,
@@ -334,8 +343,15 @@ class RiskConfig:
             max_24h_range_position_ratio: Maximum 24h range percentile allowed to buy.
             enable_universal_3d_stabilization_lock: Enforce 3-day no-drop + EMA10 lock
                 across every symbol in the universe.
+            require_strict_swing_uptrend: Require strict daily EMA10/EMA20 uptrend
+                for SWING slot allocation.
+            stale_breakeven_hours: Hours after which stagnant positions auto-escape at
+                fee-covered breakeven.
+            enable_panic_cash_reserve: Reserve 1 liquid slot when Fear & Greed is low.
+            panic_reserve_fear_greed_threshold: Fear & Greed threshold for reserve.
             enable_drawdown_breakeven_escape: Permit fee-covered breakeven exit after
                 deep drawdowns on reversal signals.
+            drawdown_escape_trigger_ratio: Drawdown ratio arming breakeven recovery.
             full_reset_before_epoch_ms: Optional UTC cutoff for one-time reset.
             btc_buy_lock_mode: BTC stabilization lock mode (AUTO/FORCE_LOCK/FORCE_OPEN).
             btc_lock_strict_mode: Require daily EMA10 >= EMA20 to unlock buys.
@@ -374,6 +390,7 @@ class RiskConfig:
             swing_trailing_pullback_ratio=swing_trailing_pullback_ratio,
             swing_trailing_min_lock_profit_usdt=swing_trailing_min_lock_profit_usdt,
             enable_drawdown_breakeven_escape=enable_drawdown_breakeven_escape,
+            drawdown_escape_trigger_ratio=drawdown_escape_trigger_ratio,
             swing_excluded_symbols=swing_excluded_symbols,
             portfolio_entry_stagger_seconds=portfolio_entry_stagger_seconds,
             enable_anti_trap_24h_filter=enable_anti_trap_24h_filter,
@@ -381,6 +398,10 @@ class RiskConfig:
             enable_universal_3d_stabilization_lock=(
                 enable_universal_3d_stabilization_lock
             ),
+            require_strict_swing_uptrend=require_strict_swing_uptrend,
+            stale_breakeven_hours=stale_breakeven_hours,
+            enable_panic_cash_reserve=enable_panic_cash_reserve,
+            panic_reserve_fear_greed_threshold=panic_reserve_fear_greed_threshold,
         )
 
 

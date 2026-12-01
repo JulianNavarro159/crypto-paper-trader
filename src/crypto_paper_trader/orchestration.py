@@ -78,6 +78,7 @@ class RealTimeTradingOrchestrator:
         self._last_portfolio_buy_ts: float = 0.0
         self._qualified_symbols: set[str] = set()
         self._swing_candidate_symbols: set[str] = set()
+        self._strict_swing_approved_symbols: set[str] | None = None
         self._buy_blocked_symbols: set[str] = set()
         self._btc_lock_reasons: tuple[str, ...] = ()
 
@@ -153,11 +154,17 @@ class RealTimeTradingOrchestrator:
         Args:
             symbols: Set of uppercase symbol identifiers approved for Swing holds.
         """
-        self._swing_candidate_symbols = {
+        filtered = {
             sym.upper()
             for sym in symbols
             if sym.upper() not in self._buy_blocked_symbols
         }
+        if (
+            self._config.risk.require_strict_swing_uptrend
+            and self._strict_swing_approved_symbols is not None
+        ):
+            filtered = filtered & self._strict_swing_approved_symbols
+        self._swing_candidate_symbols = filtered
         self._engine.set_swing_candidate_symbols(self._swing_candidate_symbols)
 
     def set_market_intelligence(self, report: MarketIntelligenceReport) -> None:
@@ -179,13 +186,42 @@ class RealTimeTradingOrchestrator:
             self._btc_lock_reasons = ()
         self._buy_blocked_symbols = blocked
         self._engine.set_buy_blocked_symbols(self._buy_blocked_symbols)
+
+        if self._config.risk.enable_panic_cash_reserve:
+            if (
+                report.fear_greed_value is not None
+                and report.fear_greed_value
+                <= self._config.risk.panic_reserve_fear_greed_threshold
+            ):
+                self._engine.set_effective_max_concurrent_positions(
+                    max(1, self._config.risk.max_concurrent_positions - 1)
+                )
+            else:
+                self._engine.set_effective_max_concurrent_positions(None)
+
         if self._qualified_symbols:
             self._qualified_symbols = {
                 sym
                 for sym in self._qualified_symbols
                 if sym not in self._buy_blocked_symbols
             }
-        if self._swing_candidate_symbols:
+        if self._config.risk.require_strict_swing_uptrend:
+            self._strict_swing_approved_symbols = {
+                sym.upper()
+                for sym in report.swing_approved_symbols
+                if sym.upper() not in self._buy_blocked_symbols
+            }
+            if self._swing_candidate_symbols:
+                self._swing_candidate_symbols = (
+                    self._swing_candidate_symbols
+                    & self._strict_swing_approved_symbols
+                )
+            else:
+                self._swing_candidate_symbols = set(
+                    self._strict_swing_approved_symbols
+                )
+            self._engine.set_swing_candidate_symbols(self._swing_candidate_symbols)
+        elif self._swing_candidate_symbols:
             self._swing_candidate_symbols = {
                 sym
                 for sym in self._swing_candidate_symbols
