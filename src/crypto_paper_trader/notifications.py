@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections import deque
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Protocol, Sequence
 
 import httpx
@@ -19,23 +21,31 @@ logger = logging.getLogger(__name__)
 class NotificationService(Protocol):
     """Protocol for dispatching real-time trading alerts to mobile devices."""
 
-    def send_alert(self, message: str) -> bool:
+    def send_alert(self, message: str, *, is_critical: bool = False) -> bool:
         """Send a formatted text alert to the configured recipient."""
+
+    def flush_pending_alerts(self) -> int:
+        """Attempt delivery of any deferred critical alerts after cooldown."""
 
 
 class NullNotificationService:
     """No-op notification service used when mobile alerts are disabled."""
 
-    def send_alert(self, message: str) -> bool:
+    def send_alert(self, message: str, *, is_critical: bool = False) -> bool:
         """Ignore alert message and return False.
 
         Args:
             message: Alert text payload.
+            is_critical: Whether the alert represents a live trade execution.
 
         Returns:
             Always False indicating no external message was sent.
         """
         return False
+
+    def flush_pending_alerts(self) -> int:
+        """Return 0 because no alerts are queued when notifications are disabled."""
+        return 0
 
 
 class NtfyNotificationService:
@@ -45,6 +55,8 @@ class NtfyNotificationService:
         topic: Unique secret topic name subscribed in the ntfy mobile app.
         base_url: Base HTTP URL for the ntfy server.
         timeout_seconds: HTTP request timeout in seconds.
+        max_pending_critical: Maximum number of critical trade alerts buffered
+            in memory during rate-limit or network outages.
     """
 
     def __init__(
@@ -52,32 +64,31 @@ class NtfyNotificationService:
         topic: str,
         base_url: str = "https://ntfy.sh",
         timeout_seconds: float = 5.0,
+        max_pending_critical: int = 50,
     ) -> None:
         self._topic = topic.strip()
         self._base_url = base_url.rstrip("/")
         self._timeout_seconds = timeout_seconds
         self._cooldown_until: float = 0.0
+        self._pending_critical: deque[tuple[str, str]] = deque(
+            maxlen=max_pending_critical
+        )
 
-    def send_alert(self, message: str) -> bool:
-        """Push a real-time alert to the ntfy mobile application with 429 retries.
+    def _enqueue_critical(self, message: str) -> None:
+        """Buffer a critical trade alert with its UTC timestamp for later delivery."""
+        timestamp_utc = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        self._pending_critical.append((timestamp_utc, message))
+        logger.warning(
+            "Queued critical trade alert for deferred ntfy delivery (pending=%d).",
+            len(self._pending_critical),
+        )
 
-        Args:
-            message: Plain-text message content to deliver.
-
-        Returns:
-            True if the ntfy server accepted the push, False otherwise.
-        """
-        if not self._topic:
-            return False
-
-        now_ts = time.time()
-        if now_ts < self._cooldown_until:
-            return False
-
+    def _dispatch_http_post(self, message: str, *, is_critical: bool) -> bool:
+        """Execute HTTP POST to ntfy with bounded short-retry and 429 cooldown."""
         endpoint = f"{self._base_url}/{self._topic}"
         headers = {
             "Title": "Binance Spot Trading Bot",
-            "Priority": "high",
+            "Priority": "high" if is_critical else "default",
             "Tags": "chart_with_upwards_trend",
         }
         for attempt in range(1, 4):
@@ -88,15 +99,15 @@ class NtfyNotificationService:
                         content=message.encode("utf-8"),
                         headers=headers,
                     )
-                    if response.status_code == 429 and attempt < 3:
+                    if response.status_code == 429:
                         retry_after_str = response.headers.get("Retry-After", "")
                         raw_wait_sec = (
                             float(retry_after_str)
                             if retry_after_str.isdigit()
                             else float(attempt * 1.0)
                         )
-                        if raw_wait_sec > 3.0:
-                            cooldown_sec = min(raw_wait_sec, 600.0)
+                        if raw_wait_sec > 3.0 or attempt >= 3:
+                            cooldown_sec = min(max(raw_wait_sec, 60.0), 43200.0)
                             self._cooldown_until = time.time() + cooldown_sec
                             logger.warning(
                                 "ntfy 429 rate limit (Retry-After=%.0fs); "
@@ -122,6 +133,54 @@ class NtfyNotificationService:
                 return False
         return False
 
+    def send_alert(self, message: str, *, is_critical: bool = False) -> bool:
+        """Push a real-time alert to ntfy, queueing critical alerts on 429/outage.
+
+        Args:
+            message: Plain-text message content to deliver.
+            is_critical: True for live BUY/SELL/DCA trade alerts that must be
+                queued and retried if ntfy is temporarily rate-limited.
+
+        Returns:
+            True if the ntfy server accepted the push immediately, False otherwise.
+        """
+        if not self._topic:
+            return False
+
+        now_ts = time.time()
+        if now_ts < self._cooldown_until:
+            if is_critical:
+                self._enqueue_critical(message)
+            return False
+
+        delivered = self._dispatch_http_post(message, is_critical=is_critical)
+        if not delivered and is_critical:
+            self._enqueue_critical(message)
+        return delivered
+
+    def flush_pending_alerts(self) -> int:
+        """Deliver queued critical trade alerts once any 429 cooldown has expired.
+
+        Returns:
+            Number of deferred critical alerts successfully delivered.
+        """
+        if not self._topic or not self._pending_critical:
+            return 0
+        if time.time() < self._cooldown_until:
+            return 0
+
+        delivered_count = 0
+        while self._pending_critical:
+            orig_ts, orig_msg = self._pending_critical.popleft()
+            delayed_payload = (
+                f"[ENVIADO CON RETRASO | HORA ORIGINAL {orig_ts}]\n{orig_msg}"
+            )
+            if not self._dispatch_http_post(delayed_payload, is_critical=True):
+                self._pending_critical.appendleft((orig_ts, orig_msg))
+                break
+            delivered_count += 1
+        return delivered_count
+
 
 class DiscordNotificationService:
     """Discord Webhook client for free mobile and desktop trade notifications.
@@ -139,11 +198,12 @@ class DiscordNotificationService:
         self._webhook_url = webhook_url.strip()
         self._timeout_seconds = timeout_seconds
 
-    def send_alert(self, message: str) -> bool:
+    def send_alert(self, message: str, *, is_critical: bool = False) -> bool:
         """Send a trading alert message to a Discord webhook channel.
 
         Args:
             message: Plain-text message content to deliver.
+            is_critical: Whether the alert represents a live trade execution.
 
         Returns:
             True if Discord accepted the webhook payload, False otherwise.
@@ -163,6 +223,10 @@ class DiscordNotificationService:
             logger.warning("Failed to deliver Discord webhook alert: %s", exc)
             return False
 
+    def flush_pending_alerts(self) -> int:
+        """Return 0 as Discord webhooks do not buffer deferred alerts."""
+        return 0
+
 
 class MultiChannelNotificationService:
     """Composite notifier that broadcasts alerts across all configured channels.
@@ -174,20 +238,28 @@ class MultiChannelNotificationService:
     def __init__(self, channels: list[NotificationService]) -> None:
         self._channels = channels
 
-    def send_alert(self, message: str) -> bool:
+    def send_alert(self, message: str, *, is_critical: bool = False) -> bool:
         """Broadcast an alert to every configured mobile notification channel.
 
         Args:
             message: Plain-text message content to deliver.
+            is_critical: Whether the alert represents a live trade execution.
 
         Returns:
             True if at least one channel delivered the message successfully.
         """
         delivered = False
         for channel in self._channels:
-            if channel.send_alert(message):
+            if channel.send_alert(message, is_critical=is_critical):
                 delivered = True
         return delivered
+
+    def flush_pending_alerts(self) -> int:
+        """Flush deferred critical alerts across all configured channels."""
+        total_flushed = 0
+        for channel in self._channels:
+            total_flushed += channel.flush_pending_alerts()
+        return total_flushed
 
 
 def build_notifier_from_env() -> NotificationService:

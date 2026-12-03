@@ -1464,7 +1464,8 @@ class PaperTradingEngine:
                 available_cash_usdt=self._available_cash_usdt,
                 cop_per_usdt_rate=self._capital_config.cop_per_usdt_rate,
                 is_live_order=self._live_client is not None,
-            )
+            ),
+            is_critical=True,
         )
         return execution
 
@@ -1879,7 +1880,8 @@ class PaperTradingEngine:
                     if len(self._open_positions) > 1 or use_dual_profile
                     else None
                 ),
-            )
+            ),
+            is_critical=True,
         )
         return execution
 
@@ -2015,7 +2017,8 @@ class PaperTradingEngine:
                 stop_loss_price=new_sl,
                 take_profit_price=new_tp,
                 win_probability_pct=win_probability_pct,
-            )
+            ),
+            is_critical=True,
         )
         return execution
 
@@ -2168,7 +2171,8 @@ class PaperTradingEngine:
                 available_cash_usdt=self._available_cash_usdt,
                 cop_per_usdt_rate=self._capital_config.cop_per_usdt_rate,
                 is_live_order=self._live_client is not None,
-            )
+            ),
+            is_critical=True,
         )
         return execution
 
@@ -2305,7 +2309,8 @@ class PaperTradingEngine:
                     position.target_net_profit_usdt if use_dual_profile else None
                 ),
                 open_positions_summary=remaining_summary or None,
-            )
+            ),
+            is_critical=True,
         )
         return execution
 

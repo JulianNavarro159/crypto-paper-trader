@@ -4162,7 +4162,8 @@ def test_surgical_reset_cutoff_liquidates_nov23_eth_avax_and_protects_near() -> 
     from crypto_paper_trader.live_exchange import BinanceSpotAuthenticatedClient
     from crypto_paper_trader.main import DEFAULT_FULL_RESET_BEFORE_EPOCH_MS
 
-    assert DEFAULT_FULL_RESET_BEFORE_EPOCH_MS == 1_795_708_080_000
+    assert DEFAULT_FULL_RESET_BEFORE_EPOCH_MS == 0
+    nov26_cutoff_ms = 1_795_708_080_000
 
     class SurgicalResetStubClient(BinanceSpotAuthenticatedClient):
         def __init__(self) -> None:
@@ -4250,8 +4251,126 @@ def test_surgical_reset_cutoff_liquidates_nov23_eth_avax_and_protects_near() -> 
     stub = SurgicalResetStubClient()
     liquidated = stub.liquidate_pre_cutoff_spot_holdings(
         universe_symbols=("ETHUSDT", "AVAXUSDT", "NEARUSDT"),
-        cutoff_epoch_ms=DEFAULT_FULL_RESET_BEFORE_EPOCH_MS,
+        cutoff_epoch_ms=nov26_cutoff_ms,
     )
     sold_syms = {rec["symbol"] for rec in liquidated}
     assert sold_syms == {"ETHUSDT", "AVAXUSDT"}
     assert "NEARUSDT" not in sold_syms
+
+
+def test_swing_1000_cop_target_and_proportional_trailing() -> None:
+    """Verify 1,000 COP Swing target (0.29 USDT) and +1.6% / 0.8% trailing lock."""
+    from crypto_paper_trader.domain import SlotRole
+
+    risk_cfg = RiskConfig.spot_dual_scalp_and_swing()
+    assert risk_cfg.swing_target_net_profit_usdt == pytest.approx(0.29)
+    assert risk_cfg.swing_trailing_arm_ratio == pytest.approx(0.016)
+    assert risk_cfg.swing_trailing_pullback_ratio == pytest.approx(0.008)
+    assert risk_cfg.swing_trailing_min_lock_profit_usdt == pytest.approx(0.12)
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "swing_1000_cop.db"
+        ledger = LedgerRepository(db_path=db_path)
+        try:
+            engine = PaperTradingEngine(
+                capital_config=CapitalConfig(
+                    initial_capital_cop=94_000.0, cop_per_usdt_rate=3_485.0
+                ),
+                exchange_config=ExchangeConfig(symbol="SOLUSDT", taker_fee_rate=0.001),
+                risk_config=risk_cfg,
+                ledger=ledger,
+            )
+            engine.set_swing_candidate_symbols({"NEARUSDT"})
+            t0 = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+            buy_sig = MarketSignal(
+                symbol="NEARUSDT",
+                evaluated_at=t0,
+                signal_type=SignalType.BUY,
+                reference_price=3.000,
+                stop_loss_price=2.950,
+                take_profit_price=3.100,
+                atr_value=0.02,
+                rsi_value=45.0,
+                fast_ema=3.000,
+                slow_ema=2.980,
+            )
+            buy_exec = engine.process_signal(buy_sig)
+            assert buy_exec is not None
+            pos = engine.get_open_position("NEARUSDT")
+            assert pos is not None
+            assert pos.slot_role == SlotRole.SWING
+            assert pos.target_net_profit_usdt == pytest.approx(0.29)
+
+            assert (
+                engine.evaluate_protective_exits(
+                    current_price=3.054,
+                    timestamp=t0 + timedelta(minutes=15),
+                    symbol="NEARUSDT",
+                )
+                is None
+            )
+
+            trail_exec = engine.evaluate_protective_exits(
+                current_price=3.029,
+                timestamp=t0 + timedelta(minutes=30),
+                symbol="NEARUSDT",
+            )
+            assert trail_exec is not None
+            assert trail_exec.reason == ExitReason.TRAILING_STOP.value
+            assert trail_exec.realized_pnl_usdt >= 0.08
+        finally:
+            ledger.close()
+
+
+def test_ntfy_429_queues_critical_trade_and_drops_non_critical(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ntfy 429 queues critical BUY/SELL alerts and delivers after cooldown."""
+    import httpx
+
+    from crypto_paper_trader.notifications import NtfyNotificationService
+
+    http_calls: list[tuple[str, str]] = []
+    return_429 = True
+
+    def mock_post(
+        self: object,
+        url: str,
+        content: bytes = b"",
+        headers: dict[str, str] | None = None,
+        **kwargs: object,
+    ) -> httpx.Response:
+        text = content.decode("utf-8") if isinstance(content, bytes) else str(content)
+        prio = (headers or {}).get("Priority", "")
+        http_calls.append((prio, text))
+        req = httpx.Request("POST", url)
+        if return_429:
+            return httpx.Response(
+                status_code=429,
+                headers={"Retry-After": "120"},
+                request=req,
+            )
+        return httpx.Response(status_code=200, request=req)
+
+    monkeypatch.setattr(httpx.Client, "post", mock_post)
+    service = NtfyNotificationService(topic="test_topic")
+
+    assert service.send_alert("Routine Heartbeat", is_critical=False) is False
+    assert len(http_calls) == 1
+
+    assert service.send_alert("Ignored Heartbeat 2", is_critical=False) is False
+    assert len(http_calls) == 1
+
+    assert service.send_alert("LIVE BUY NEAR", is_critical=True) is False
+    assert len(http_calls) == 1
+    assert service.flush_pending_alerts() == 0
+
+    return_429 = False
+    service._cooldown_until = 0.0
+    flushed = service.flush_pending_alerts()
+    assert flushed == 1
+    assert len(http_calls) == 2
+    assert http_calls[1][0] == "high"
+    assert "[ENVIADO CON RETRASO | HORA ORIGINAL" in http_calls[1][1]
+    assert "LIVE BUY NEAR" in http_calls[1][1]
+    assert service.flush_pending_alerts() == 0

@@ -38,7 +38,6 @@ from crypto_paper_trader.market_intelligence import (
     BtcLockState,
     MarketIntelligenceReport,
     MarketIntelligenceService,
-    MarketRiskLevel,
     format_market_intelligence_log,
 )
 from crypto_paper_trader.notifications import (
@@ -47,7 +46,6 @@ from crypto_paper_trader.notifications import (
     format_balance_summary_alert,
     format_full_reset_alert,
     format_heartbeat_alert,
-    format_market_intelligence_alert,
     format_recovery_alert,
     format_startup_alert,
 )
@@ -63,7 +61,7 @@ from crypto_paper_trader.scanner import (
 from crypto_paper_trader.strategy import evaluate_macro_regime
 
 logger = logging.getLogger(__name__)
-DEFAULT_FULL_RESET_BEFORE_EPOCH_MS = 1_795_708_080_000
+DEFAULT_FULL_RESET_BEFORE_EPOCH_MS = 0
 
 
 def configure_structured_logging(level: int = logging.INFO) -> None:
@@ -381,7 +379,7 @@ async def start_periodic_health_heartbeat(
         Callable[[], MarketIntelligenceReport | None] | None
     ) = None,
 ) -> None:
-    """Send periodic health confirmation alerts to ntfy every two hours.
+    """Send periodic health confirmation alerts to ntfy every six hours.
 
     Args:
         notifier: Notification service configured for mobile push.
@@ -465,12 +463,35 @@ async def start_periodic_health_heartbeat(
                 if open_positions
                 else None,
             )
-            delivered = notifier.send_alert(heartbeat_msg)
-            interval_seconds = 7200.0 if delivered else 900.0
+            notifier.send_alert(heartbeat_msg, is_critical=False)
+            interval_seconds = 21600.0
         except Exception as heartbeat_exc:
             logger.warning("Heartbeat health alert failed: %s", heartbeat_exc)
-            interval_seconds = 900.0
+            interval_seconds = 3600.0
         await asyncio.sleep(interval_seconds)
+
+
+async def start_pending_alert_flusher(
+    notifier: NotificationService,
+    poll_interval_seconds: float = 60.0,
+) -> None:
+    """Periodically flush deferred critical trade alerts once ntfy cooldown ends.
+
+    Args:
+        notifier: Notification service supporting deferred critical alert flushing.
+        poll_interval_seconds: Seconds between queue flush attempts.
+    """
+    while True:
+        await asyncio.sleep(poll_interval_seconds)
+        try:
+            flushed = notifier.flush_pending_alerts()
+            if flushed > 0:
+                logger.info(
+                    "Delivered %d deferred critical trade alert(s) to ntfy.",
+                    flushed,
+                )
+        except Exception as exc:
+            logger.warning("Pending alert flusher failed: %s", exc)
 
 
 async def run_application(args: argparse.Namespace) -> None:
@@ -504,15 +525,15 @@ async def run_application(args: argparse.Namespace) -> None:
         ),
         risk=RiskConfig.spot_dual_scalp_and_swing(
             scalp_target_net_profit_usdt=0.030,
-            swing_target_net_profit_usdt=0.55,
+            swing_target_net_profit_usdt=0.29,
             max_concurrent_positions=3,
             swing_slot_count=1,
             swing_allocation_fraction=0.44,
             swing_reconcile_min_notional_usdt=9.0,
             enable_swing_trailing_lock=True,
-            swing_trailing_arm_ratio=0.030,
-            swing_trailing_pullback_ratio=0.015,
-            swing_trailing_min_lock_profit_usdt=0.20,
+            swing_trailing_arm_ratio=0.016,
+            swing_trailing_pullback_ratio=0.008,
+            swing_trailing_min_lock_profit_usdt=0.12,
             enable_scalp_trailing_runner=True,
             scalp_trailing_arm_ratio=0.0048,
             scalp_trailing_pullback_ratio=0.0035,
@@ -727,7 +748,6 @@ async def run_application(args: argparse.Namespace) -> None:
         ),
     )
     latest_intel_report: MarketIntelligenceReport | None = None
-    last_alerted_intel_key: tuple[BtcLockState, MarketRiskLevel, bool] | None = None
 
     if existing_open_pos is not None:
         config = replace(
@@ -843,13 +863,6 @@ async def run_application(args: argparse.Namespace) -> None:
             interval=config.exchange.interval,
         )
     )
-    if latest_intel_report is not None and args.mode == "live":
-        last_alerted_intel_key = (
-            latest_intel_report.btc_lock_state,
-            latest_intel_report.risk_level,
-            bool(latest_intel_report.unlocked_symbols),
-        )
-        notifier.send_alert(format_market_intelligence_alert(latest_intel_report))
 
     asyncio.create_task(
         start_periodic_health_heartbeat(
@@ -860,6 +873,7 @@ async def run_application(args: argparse.Namespace) -> None:
             get_intelligence_report=lambda: latest_intel_report,
         )
     )
+    asyncio.create_task(start_pending_alert_flusher(notifier=notifier))
 
     last_recovery_alert_time: float = 0.0
     orchestrator = build_default_orchestrator(
@@ -983,19 +997,6 @@ async def run_application(args: argparse.Namespace) -> None:
                         format_market_intelligence_log(latest_intel_report),
                     )
                     orchestrator.set_market_intelligence(latest_intel_report)
-                    current_intel_key = (
-                        latest_intel_report.btc_lock_state,
-                        latest_intel_report.risk_level,
-                        bool(latest_intel_report.unlocked_symbols),
-                    )
-                    if (
-                        args.mode == "live"
-                        and current_intel_key != last_alerted_intel_key
-                    ):
-                        last_alerted_intel_key = current_intel_key
-                        notifier.send_alert(
-                            format_market_intelligence_alert(latest_intel_report)
-                        )
                     blocked_rescan: set[str] = set()
                     if config.risk.enable_universal_3d_stabilization_lock:
                         blocked_rescan.update(
