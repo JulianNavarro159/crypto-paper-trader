@@ -393,7 +393,7 @@ class RealTimeTradingOrchestrator:
         if protective_exit is not None:
             cooldown_secs = 0.0
             if protective_exit.reason == ExitReason.STOP_LOSS.value:
-                cooldown_secs = 900.0
+                cooldown_secs = self._config.risk.stop_loss_cooldown_seconds
             elif protective_exit.reason in (
                 ExitReason.TRAILING_STOP.value,
                 ExitReason.TAKE_PROFIT.value,
@@ -521,6 +521,7 @@ class RealTimeTradingOrchestrator:
             and self._multi_symbol_mode
             and self._qualified_symbols
             and target_symbol not in self._qualified_symbols
+            and not self._engine.has_active_recovery_target(target_symbol)
         ):
             logger.info(
                 "Suppressed BUY signal on %s: symbol not in top qualified "

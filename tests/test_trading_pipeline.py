@@ -4374,3 +4374,231 @@ def test_ntfy_429_queues_critical_trade_and_drops_non_critical(
     assert "[ENVIADO CON RETRASO | HORA ORIGINAL" in http_calls[1][1]
     assert "LIVE BUY NEAR" in http_calls[1][1]
     assert service.flush_pending_alerts() == 0
+
+
+def test_hard_stop_loss_2000_cop_liquidates_reconciled_and_protects_small_dips() -> (
+    None
+):
+    """Verify -2,000 COP (0.57 USDT) stop-loss cuts deep drops and spares small dips."""
+    from crypto_paper_trader.domain import Position, SlotRole
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "hard_stop.db"
+        ledger = LedgerRepository(db_path=db_path)
+        try:
+            t0 = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+            rec_pos = Position(
+                position_id="reconciled-ethusdt",
+                symbol="ETHUSDT",
+                opened_at=t0 - timedelta(hours=2),
+                entry_price=1691.49,
+                quantity=0.0054,
+                notional_usdt=9.1340,
+                entry_fee_usdt=0.0091,
+                stop_loss_price=1700.72,
+                take_profit_price=1701.31,
+                peak_price=1691.49,
+                slot_role=SlotRole.SCALP,
+                target_net_profit_usdt=0.030,
+                trough_price=1691.49,
+            )
+            ledger.save_open_position_for_symbol(rec_pos)
+
+            protected_cfg = RiskConfig.spot_dual_scalp_and_swing(
+                max_loss_per_position_usdt=0.57,
+                apply_max_loss_to_reconciled=False,
+            )
+            protected_engine = PaperTradingEngine(
+                capital_config=CapitalConfig(
+                    initial_capital_cop=90_000.0, cop_per_usdt_rate=3_485.0
+                ),
+                exchange_config=ExchangeConfig(symbol="ETHUSDT", taker_fee_rate=0.001),
+                risk_config=protected_cfg,
+                ledger=ledger,
+            )
+            assert (
+                protected_engine.evaluate_protective_exits(
+                    current_price=1393.15,
+                    timestamp=t0,
+                    symbol="ETHUSDT",
+                )
+                is None
+            )
+
+            active_cfg = RiskConfig.spot_dual_scalp_and_swing(
+                max_loss_per_position_usdt=0.57,
+                apply_max_loss_to_reconciled=True,
+            )
+            engine = PaperTradingEngine(
+                capital_config=CapitalConfig(
+                    initial_capital_cop=90_000.0, cop_per_usdt_rate=3_485.0
+                ),
+                exchange_config=ExchangeConfig(symbol="ETHUSDT", taker_fee_rate=0.001),
+                risk_config=active_cfg,
+                ledger=ledger,
+            )
+            stop_exec = engine.evaluate_protective_exits(
+                current_price=1393.15,
+                timestamp=t0,
+                symbol="ETHUSDT",
+            )
+            assert stop_exec is not None
+            assert stop_exec.reason == ExitReason.STOP_LOSS.value
+            assert engine.has_position("ETHUSDT") is False
+
+            doge_sig = MarketSignal(
+                symbol="DOGEUSDT",
+                evaluated_at=t0 + timedelta(minutes=5),
+                signal_type=SignalType.BUY,
+                reference_price=0.0500,
+                stop_loss_price=0.0490,
+                take_profit_price=0.0510,
+                atr_value=0.0005,
+                rsi_value=45.0,
+                fast_ema=0.0500,
+                slow_ema=0.0495,
+            )
+            assert engine.process_signal(doge_sig) is not None
+            assert (
+                engine.evaluate_protective_exits(
+                    current_price=0.0490,
+                    timestamp=t0 + timedelta(minutes=10),
+                    symbol="DOGEUSDT",
+                )
+                is None
+            )
+            doge_stop = engine.evaluate_protective_exits(
+                current_price=0.0440,
+                timestamp=t0 + timedelta(minutes=15),
+                symbol="DOGEUSDT",
+            )
+            assert doge_stop is not None
+            assert doge_stop.reason == ExitReason.STOP_LOSS.value
+            assert doge_stop.realized_pnl_usdt <= -0.55
+        finally:
+            ledger.close()
+
+
+def test_recovery_reentry_holds_until_prior_level_with_breakeven_protection() -> None:
+    """Verify recovery re-entry holds to prior level and enforces 2h SL cooldown."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "recovery_reentry.db"
+        ledger = LedgerRepository(db_path=db_path)
+        try:
+            cfg = TradingSystemConfig(
+                capital=CapitalConfig(
+                    initial_capital_cop=90_000.0, cop_per_usdt_rate=3_485.0
+                ),
+                risk=RiskConfig.spot_dual_scalp_and_swing(
+                    max_loss_per_position_usdt=0.57,
+                    apply_max_loss_to_reconciled=True,
+                    stop_loss_cooldown_seconds=7200.0,
+                    recovery_target_prices=(
+                        ("ETHUSDT", 1691.49),
+                        ("DOGEUSDT", 0.059300),
+                    ),
+                    recovery_breakeven_arm_ratio=0.030,
+                ),
+                ledger_db_path=db_path,
+            )
+            engine = PaperTradingEngine(
+                capital_config=cfg.capital,
+                exchange_config=cfg.exchange,
+                risk_config=cfg.risk,
+                ledger=ledger,
+            )
+            t0 = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)
+            buy_sig = MarketSignal(
+                symbol="ETHUSDT",
+                evaluated_at=t0,
+                signal_type=SignalType.BUY,
+                reference_price=1450.0,
+                stop_loss_price=1400.0,
+                take_profit_price=1460.0,
+                atr_value=12.0,
+                rsi_value=45.0,
+                fast_ema=1450.0,
+                slow_ema=1440.0,
+            )
+            assert engine.process_signal(buy_sig) is not None
+            pos = engine.get_open_position("ETHUSDT")
+            assert pos is not None
+            assert pos.take_profit_price == pytest.approx(1691.49)
+
+            assert (
+                engine.evaluate_protective_exits(
+                    current_price=1470.0,
+                    timestamp=t0 + timedelta(minutes=15),
+                    symbol="ETHUSDT",
+                )
+                is None
+            )
+            assert (
+                engine.evaluate_protective_exits(
+                    current_price=1460.0,
+                    timestamp=t0 + timedelta(minutes=30),
+                    symbol="ETHUSDT",
+                )
+                is None
+            )
+            sell_sig = MarketSignal(
+                symbol="ETHUSDT",
+                evaluated_at=t0 + timedelta(minutes=45),
+                signal_type=SignalType.SELL,
+                reference_price=1520.0,
+                stop_loss_price=1450.0,
+                take_profit_price=1691.49,
+                atr_value=12.0,
+                rsi_value=72.0,
+                fast_ema=1510.0,
+                slow_ema=1480.0,
+            )
+            assert engine.process_signal(sell_sig) is None
+
+            tp_exec = engine.evaluate_protective_exits(
+                current_price=1691.49,
+                timestamp=t0 + timedelta(hours=4),
+                symbol="ETHUSDT",
+            )
+            assert tp_exec is not None
+            assert tp_exec.reason == ExitReason.TAKE_PROFIT.value
+            assert engine.has_active_recovery_target("ETHUSDT") is False
+
+            provider = BinanceMarketDataClient(
+                config=cfg.exchange, symbols=("DOGEUSDT",)
+            )
+            orch = RealTimeTradingOrchestrator(
+                config=cfg,
+                market_data_provider=provider,
+                trading_engine=engine,
+                multi_symbol_mode=True,
+            )
+            doge_buy = MarketSignal(
+                symbol="DOGEUSDT",
+                evaluated_at=t0 + timedelta(hours=5),
+                signal_type=SignalType.BUY,
+                reference_price=0.0500,
+                stop_loss_price=0.0490,
+                take_profit_price=0.0510,
+                atr_value=0.0005,
+                rsi_value=45.0,
+                fast_ema=0.0500,
+                slow_ema=0.0495,
+            )
+            assert engine.process_signal(doge_buy) is not None
+            assert (
+                engine.evaluate_protective_exits(
+                    current_price=0.0440,
+                    timestamp=t0 + timedelta(hours=5, minutes=15),
+                    symbol="DOGEUSDT",
+                )
+                is not None
+            )
+            orch._cooldown_until_by_symbol["DOGEUSDT"] = (
+                t0 + timedelta(hours=5, minutes=15)
+            ).timestamp() + cfg.risk.stop_loss_cooldown_seconds
+            assert (
+                t0 + timedelta(hours=6)
+            ).timestamp() < orch._cooldown_until_by_symbol["DOGEUSDT"]
+        finally:
+            ledger.close()

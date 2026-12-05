@@ -623,6 +623,12 @@ class PaperTradingEngine:
         self._buy_blocked_symbols: set[str] = set()
         self._swing_candidate_symbols: set[str] = set()
         self._effective_max_concurrent_positions: int | None = None
+        self._recovery_target_prices: dict[str, float] = {
+            sym.upper(): price
+            for sym, price in risk_config.recovery_target_prices
+            if price > 0.0
+        }
+        self._completed_recovery_symbols: set[str] = set()
         loaded_positions = self._ledger.fetch_all_open_positions()
         self._open_positions: dict[str, Position] = {
             pos.symbol.upper(): pos for pos in loaded_positions
@@ -833,6 +839,10 @@ class PaperTradingEngine:
             if pos.target_net_profit_usdt > 0.0
             else self._risk_config.min_target_net_profit_usdt
         )
+        recovery_tp = self.get_recovery_target_price(pos.symbol)
+        is_recovery_hold = (
+            recovery_tp is not None and pos.entry_price < (recovery_tp * 0.99)
+        )
         return compute_no_loss_exit_levels(
             entry_price=pos.entry_price,
             quantity=pos.quantity,
@@ -840,6 +850,7 @@ class PaperTradingEngine:
             taker_fee_rate=self._exchange_config.taker_fee_rate,
             min_target_net_profit_usdt=scalp_target,
             include_live_spread_cushion=self._live_client is not None,
+            min_floor_net_profit_usdt=0.002 if is_recovery_hold else None,
         )
 
     def _compute_breakeven_floor_price(self, pos: Position) -> float:
@@ -854,6 +865,37 @@ class PaperTradingEngine:
             min_floor_net_profit_usdt=0.002,
         )
         return floor_price
+
+    def get_recovery_target_price(self, symbol: str) -> float | None:
+        """Return prior entry recovery target price for symbol if still active."""
+        upper_sym = symbol.upper()
+        if upper_sym in self._completed_recovery_symbols:
+            return None
+        return self._recovery_target_prices.get(upper_sym)
+
+    def has_active_recovery_target(self, symbol: str) -> bool:
+        """Return True when symbol has an active recovery rebound target."""
+        return self.get_recovery_target_price(symbol) is not None
+
+    def _compute_hard_stop_loss_price(self, pos: Position) -> float | None:
+        """Compute emergency stop-loss price capping net loss per position."""
+        max_loss = self._risk_config.max_loss_per_position_usdt
+        if max_loss <= 0.0:
+            return None
+        if (
+            not self._risk_config.apply_max_loss_to_reconciled
+            and pos.position_id.startswith("reconciled-")
+        ):
+            return None
+        net_target_proceeds = pos.notional_usdt - max_loss
+        if net_target_proceeds <= 0.0:
+            return None
+        safe_qty = max(pos.quantity, 1e-12)
+        safe_net_factor = max(1.0 - self._exchange_config.taker_fee_rate, 1e-9)
+        raw_sl = net_target_proceeds / (safe_qty * safe_net_factor)
+        if raw_sl <= 0.0:
+            return None
+        return round(min(pos.entry_price * 0.999, raw_sl), 10)
 
     def resolve_next_slot_role(self, symbol: str) -> SlotRole | None:
         """Determine whether symbol can open a SWING or SCALP slot right now.
@@ -1080,6 +1122,51 @@ class PaperTradingEngine:
         new_trough = min(base_trough, current_price)
 
         if self._risk_config.no_loss_spot_mode:
+            hard_sl = self._compute_hard_stop_loss_price(pos)
+            if hard_sl is not None and current_price <= hard_sl:
+                return self._close_active_position(
+                    exit_price=current_price,
+                    timestamp=timestamp,
+                    reason=ExitReason.STOP_LOSS.value,
+                    symbol=pos.symbol,
+                )
+
+            recovery_tp = self.get_recovery_target_price(pos.symbol)
+            if recovery_tp is not None and pos.entry_price < (recovery_tp * 0.99):
+                if (
+                    new_peak > pos.peak_price
+                    or new_trough < base_trough
+                    or pos.trough_price <= 0.0
+                    or pos.take_profit_price < recovery_tp
+                ):
+                    pos = replace(
+                        pos,
+                        take_profit_price=max(pos.take_profit_price, recovery_tp),
+                        peak_price=new_peak,
+                        trough_price=new_trough,
+                    )
+                    self._persist_position_update(pos)
+                if current_price >= recovery_tp:
+                    return self._close_active_position(
+                        exit_price=current_price,
+                        timestamp=timestamp,
+                        reason=ExitReason.TAKE_PROFIT.value,
+                        symbol=pos.symbol,
+                    )
+                breakeven_arm_price = pos.entry_price * (
+                    1.0 + self._risk_config.recovery_breakeven_arm_ratio
+                )
+                if new_peak >= breakeven_arm_price:
+                    be_floor = self._compute_breakeven_floor_price(pos)
+                    if current_price <= be_floor and current_price >= pos.entry_price:
+                        return self._close_active_position(
+                            exit_price=current_price,
+                            timestamp=timestamp,
+                            reason=ExitReason.BREAKEVEN_RECOVERY.value,
+                            symbol=pos.symbol,
+                        )
+                return None
+
             safety_floor, role_take_profit = self._compute_position_exit_levels(pos)
 
             if pos.slot_role == SlotRole.SWING:
@@ -1490,6 +1577,18 @@ class PaperTradingEngine:
 
         if target_pos is not None and signal.signal_type == SignalType.SELL:
             if self._risk_config.no_loss_spot_mode:
+                recovery_tp = self.get_recovery_target_price(target_pos.symbol)
+                if recovery_tp is not None and target_pos.entry_price < (
+                    recovery_tp * 0.99
+                ):
+                    if signal.reference_price >= recovery_tp:
+                        return self._close_active_position(
+                            exit_price=signal.reference_price,
+                            timestamp=signal.evaluated_at,
+                            reason=ExitReason.TAKE_PROFIT.value,
+                            symbol=target_pos.symbol,
+                        )
+                    return None
                 safety_floor, role_take_profit = self._compute_position_exit_levels(
                     target_pos
                 )
@@ -1802,6 +1901,15 @@ class PaperTradingEngine:
                     0.002 if assigned_role == SlotRole.SWING else None
                 ),
             )
+            recovery_tp = self.get_recovery_target_price(signal.symbol)
+            if recovery_tp is not None and recovery_tp > (entry_price * 1.01):
+                take_profit_price = round(recovery_tp, 10)
+                implied_net_gain = (
+                    quantity
+                    * recovery_tp
+                    * (1.0 - self._exchange_config.taker_fee_rate)
+                ) - proposed_notional_usdt
+                target_net_profit_usdt = round(max(0.0, implied_net_gain), 6)
 
         position_id = f"pos-{client_order_id[-12:]}"
 
@@ -2198,18 +2306,30 @@ class PaperTradingEngine:
         if position is None:
             return None
         if self._risk_config.no_loss_spot_mode:
-            if reason == ExitReason.BREAKEVEN_RECOVERY.value:
-                safety_floor = self._compute_breakeven_floor_price(position)
+            if reason == ExitReason.STOP_LOSS.value:
+                hard_sl = self._compute_hard_stop_loss_price(position)
+                if hard_sl is None or exit_price > hard_sl:
+                    logger.info(
+                        "Deferred STOP_LOSS on %s: price %s above hard cap %s.",
+                        position.symbol,
+                        format_price(exit_price),
+                        format_price(hard_sl or position.entry_price),
+                    )
+                    return None
             else:
-                safety_floor, _ = self._compute_position_exit_levels(position)
-            if exit_price < safety_floor:
-                logger.info(
-                    "Deferred exit on %s: price %s is below no-loss safety floor %s.",
-                    position.symbol,
-                    format_price(exit_price),
-                    format_price(safety_floor),
-                )
-                return None
+                if reason == ExitReason.BREAKEVEN_RECOVERY.value:
+                    safety_floor = self._compute_breakeven_floor_price(position)
+                else:
+                    safety_floor, _ = self._compute_position_exit_levels(position)
+                if exit_price < safety_floor:
+                    logger.info(
+                        "Deferred exit on %s: price %s is below no-loss "
+                        "safety floor %s.",
+                        position.symbol,
+                        format_price(exit_price),
+                        format_price(safety_floor),
+                    )
+                    return None
         client_order_id = generate_client_order_id(
             symbol=position.symbol,
             side=OrderSide.SELL,
@@ -2281,6 +2401,15 @@ class PaperTradingEngine:
             reason=reason,
         )
         self._ledger.record_execution(execution)
+        upper_sym = position.symbol.upper()
+        if reason == ExitReason.STOP_LOSS.value:
+            self._recovery_target_prices.setdefault(upper_sym, position.entry_price)
+            self._completed_recovery_symbols.discard(upper_sym)
+        elif reason == ExitReason.TAKE_PROFIT.value:
+            rec_target = self._recovery_target_prices.get(upper_sym)
+            if rec_target is not None and actual_exit_price >= (rec_target * 0.995):
+                self._completed_recovery_symbols.add(upper_sym)
+                self._recovery_target_prices.pop(upper_sym, None)
         mode_tag = "LIVE" if self._live_client is not None else "PAPER"
         use_dual_profile = (
             self._risk_config.enable_dual_target_slots
