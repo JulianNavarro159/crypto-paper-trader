@@ -897,18 +897,21 @@ class PaperTradingEngine:
             return None
         return round(min(pos.entry_price * 0.999, raw_sl), 10)
 
-    def resolve_next_slot_role(self, symbol: str) -> SlotRole | None:
+    def resolve_next_slot_role(
+        self, symbol: str, *, allow_rebound_override: bool = False
+    ) -> SlotRole | None:
         """Determine whether symbol can open a SWING or SCALP slot right now.
 
         Args:
             symbol: Candidate trading pair symbol.
+            allow_rebound_override: Bypass 3-day buy block for confirmed rebounds.
 
         Returns:
             Assigned SlotRole if entry is permitted, otherwise None.
         """
         self._reconcile_external_clear()
         upper_sym = symbol.upper()
-        if upper_sym in self._buy_blocked_symbols:
+        if not allow_rebound_override and upper_sym in self._buy_blocked_symbols:
             return None
         if upper_sym in self._open_positions:
             return None
@@ -1037,9 +1040,16 @@ class PaperTradingEngine:
         self._reconcile_external_clear()
         return self._open_positions.get(symbol.upper())
 
-    def can_open_position_for_symbol(self, symbol: str) -> bool:
+    def can_open_position_for_symbol(
+        self, symbol: str, *, allow_rebound_override: bool = False
+    ) -> bool:
         """Return True if a new slot is available to open a position for symbol."""
-        return self.resolve_next_slot_role(symbol) is not None
+        return (
+            self.resolve_next_slot_role(
+                symbol, allow_rebound_override=allow_rebound_override
+            )
+            is not None
+        )
 
     def can_open_additional_positions(self) -> bool:
         """Return True if additional slots and cash remain for concurrent trades."""
@@ -1073,15 +1083,23 @@ class PaperTradingEngine:
         min_required_cash = self._exchange_config.min_notional_usdt + 0.50
         return self._available_cash_usdt >= min_required_cash
 
-    def can_open_or_dca_symbol(self, symbol: str, current_price: float) -> bool:
+    def can_open_or_dca_symbol(
+        self,
+        symbol: str,
+        current_price: float,
+        *,
+        allow_rebound_override: bool = False,
+    ) -> bool:
         """Return True if symbol can open a fresh slot or execute a Smart DCA buy."""
         self._reconcile_external_clear()
         upper_sym = symbol.upper()
-        if upper_sym in self._buy_blocked_symbols:
+        if not allow_rebound_override and upper_sym in self._buy_blocked_symbols:
             return False
         pos = self._open_positions.get(upper_sym)
         if pos is None:
-            return self.can_open_position_for_symbol(symbol)
+            return self.can_open_position_for_symbol(
+                symbol, allow_rebound_override=allow_rebound_override
+            )
         return self._can_dca_position(pos, current_price)
 
     def _resolve_target_position(self, symbol: str | None) -> Position | None:
@@ -1561,6 +1579,8 @@ class PaperTradingEngine:
         signal: MarketSignal,
         win_probability_pct: float | None = None,
         allocation_fraction: float | None = None,
+        *,
+        allow_rebound_override: bool = False,
     ) -> TradeExecution | None:
         """Process a strategy MarketSignal and execute paper orders if valid.
 
@@ -1697,11 +1717,14 @@ class PaperTradingEngine:
             return None
 
         if signal.signal_type == SignalType.BUY:
-            if target_pos is None and self.can_open_position_for_symbol(signal.symbol):
+            if target_pos is None and self.can_open_position_for_symbol(
+                signal.symbol, allow_rebound_override=allow_rebound_override
+            ):
                 return self._open_new_position(
                     signal=signal,
                     win_probability_pct=win_probability_pct,
                     allocation_fraction=allocation_fraction,
+                    allow_rebound_override=allow_rebound_override,
                 )
             if target_pos is not None and self._can_dca_position(
                 target_pos, signal.reference_price
@@ -1719,6 +1742,8 @@ class PaperTradingEngine:
         signal: MarketSignal,
         win_probability_pct: float | None = None,
         allocation_fraction: float | None = None,
+        *,
+        allow_rebound_override: bool = False,
     ) -> TradeExecution | None:
         """Validate and execute a simulated BUY entry order.
 
@@ -1726,11 +1751,14 @@ class PaperTradingEngine:
             signal: BUY MarketSignal with entry, stop loss, and take profit prices.
             win_probability_pct: Optional 10,000-replay Time Machine win probability.
             allocation_fraction: Optional dynamic budget allocation fraction.
+            allow_rebound_override: Bypass 3-day buy block for confirmed rebounds.
 
         Returns:
             TradeExecution if the order passed validation and filled, else None.
         """
-        assigned_role = self.resolve_next_slot_role(signal.symbol)
+        assigned_role = self.resolve_next_slot_role(
+            signal.symbol, allow_rebound_override=allow_rebound_override
+        )
         if assigned_role is None:
             return None
 

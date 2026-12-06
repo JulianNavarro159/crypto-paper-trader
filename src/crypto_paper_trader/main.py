@@ -556,6 +556,8 @@ async def run_application(args: argparse.Namespace) -> None:
                 ("DOGEUSDT", 0.059300),
             ),
             recovery_breakeven_arm_ratio=0.030,
+            enable_rebound_lock_override=True,
+            rebound_override_min_6h_gain_ratio=0.010,
             full_reset_before_epoch_ms=reset_cutoff_ms,
             btc_buy_lock_mode=btc_lock_mode,
             btc_lock_strict_mode=btc_lock_strict,

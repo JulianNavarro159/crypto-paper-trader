@@ -191,6 +191,8 @@ class RiskConfig:
     stop_loss_cooldown_seconds: float = 900.0
     recovery_target_prices: tuple[tuple[str, float], ...] = ()
     recovery_breakeven_arm_ratio: float = 0.030
+    enable_rebound_lock_override: bool = False
+    rebound_override_min_6h_gain_ratio: float = 0.010
 
     @classmethod
     def spot_no_loss_micro_profit(
@@ -327,6 +329,8 @@ class RiskConfig:
         stop_loss_cooldown_seconds: float = 900.0,
         recovery_target_prices: tuple[tuple[str, float], ...] = (),
         recovery_breakeven_arm_ratio: float = 0.030,
+        enable_rebound_lock_override: bool = False,
+        rebound_override_min_6h_gain_ratio: float = 0.010,
         full_reset_before_epoch_ms: int = 0,
         btc_buy_lock_mode: str = "AUTO",
         btc_lock_strict_mode: bool = False,
@@ -371,6 +375,10 @@ class RiskConfig:
                 hold rebound re-entries until reaching their prior price level.
             recovery_breakeven_arm_ratio: Rally ratio above rebound entry that arms
                 fee-covered breakeven protection during recovery holds.
+            enable_rebound_lock_override: Permit confirmed short-term rebound entries
+                on non-BTC coins despite 3-day lock when hard stop-loss is active.
+            rebound_override_min_6h_gain_ratio: Minimum 6h price gain required to
+                confirm a rebound override entry.
             full_reset_before_epoch_ms: Optional UTC cutoff for one-time reset.
             btc_buy_lock_mode: BTC stabilization lock mode (AUTO/FORCE_LOCK/FORCE_OPEN).
             btc_lock_strict_mode: Require daily EMA10 >= EMA20 to unlock buys.
@@ -426,6 +434,8 @@ class RiskConfig:
             stop_loss_cooldown_seconds=stop_loss_cooldown_seconds,
             recovery_target_prices=recovery_target_prices,
             recovery_breakeven_arm_ratio=recovery_breakeven_arm_ratio,
+            enable_rebound_lock_override=enable_rebound_lock_override,
+            rebound_override_min_6h_gain_ratio=rebound_override_min_6h_gain_ratio,
         )
 
 

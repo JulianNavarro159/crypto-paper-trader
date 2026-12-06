@@ -65,10 +65,12 @@ class NtfyNotificationService:
         base_url: str = "https://ntfy.sh",
         timeout_seconds: float = 5.0,
         max_pending_critical: int = 50,
+        access_token: str = "",
     ) -> None:
         self._topic = topic.strip()
         self._base_url = base_url.rstrip("/")
         self._timeout_seconds = timeout_seconds
+        self._access_token = access_token.strip()
         self._cooldown_until: float = 0.0
         self._pending_critical: deque[tuple[str, str]] = deque(
             maxlen=max_pending_critical
@@ -91,6 +93,8 @@ class NtfyNotificationService:
             "Priority": "high" if is_critical else "default",
             "Tags": "chart_with_upwards_trend",
         }
+        if self._access_token:
+            headers["Authorization"] = f"Bearer {self._access_token}"
         for attempt in range(1, 4):
             try:
                 with httpx.Client(timeout=self._timeout_seconds) as client:
@@ -271,9 +275,18 @@ def build_notifier_from_env() -> NotificationService:
     channels: list[NotificationService] = []
 
     ntfy_topic = os.getenv("NTFY_TOPIC", "").strip()
+    ntfy_token = os.getenv("NTFY_TOKEN", "").strip()
+    if ntfy_token.startswith("your_"):
+        ntfy_token = ""
     if ntfy_topic and not ntfy_topic.startswith("your_"):
-        logger.info("Mobile ntfy push notifications enabled (topic=%s)", ntfy_topic)
-        channels.append(NtfyNotificationService(topic=ntfy_topic))
+        logger.info(
+            "Mobile ntfy push notifications enabled (topic=%s, auth=%s)",
+            ntfy_topic,
+            "token" if ntfy_token else "anonymous",
+        )
+        channels.append(
+            NtfyNotificationService(topic=ntfy_topic, access_token=ntfy_token)
+        )
 
     discord_webhook = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
     if discord_webhook and not discord_webhook.startswith("your_"):

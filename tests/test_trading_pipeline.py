@@ -4602,3 +4602,158 @@ def test_recovery_reentry_holds_until_prior_level_with_breakeven_protection() ->
             ).timestamp() < orch._cooldown_until_by_symbol["DOGEUSDT"]
         finally:
             ledger.close()
+
+
+def test_confirmed_rebound_override_allows_locked_recovery_buy_and_blocks_btc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify confirmed rebound override buys locked altcoins but keeps BTC locked."""
+    from crypto_paper_trader.market_intelligence import (
+        BtcLockState,
+        MarketIntelligenceReport,
+        MarketRiskLevel,
+    )
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "rebound_override.db"
+        ledger = LedgerRepository(db_path=db_path)
+        try:
+            cfg = TradingSystemConfig(
+                capital=CapitalConfig(
+                    initial_capital_cop=90_000.0, cop_per_usdt_rate=3_485.0
+                ),
+                risk=replace(
+                    RiskConfig.spot_dual_scalp_and_swing(
+                        max_loss_per_position_usdt=0.57,
+                        apply_max_loss_to_reconciled=True,
+                        recovery_target_prices=(("ETHUSDT", 1691.49),),
+                        enable_rebound_lock_override=True,
+                        rebound_override_min_6h_gain_ratio=0.010,
+                        enable_anti_trap_24h_filter=False,
+                    ),
+                    enable_time_machine_gate=False,
+                ),
+                ledger_db_path=db_path,
+            )
+            engine = PaperTradingEngine(
+                capital_config=cfg.capital,
+                exchange_config=cfg.exchange,
+                risk_config=cfg.risk,
+                ledger=ledger,
+            )
+            provider = BinanceMarketDataClient(
+                config=cfg.exchange, symbols=("BTCUSDT", "ETHUSDT")
+            )
+            orch = RealTimeTradingOrchestrator(
+                config=cfg,
+                market_data_provider=provider,
+                trading_engine=engine,
+                multi_symbol_mode=True,
+            )
+            t0 = datetime(2026, 12, 6, 0, 0, tzinfo=timezone.utc)
+            intel_report = MarketIntelligenceReport(
+                evaluated_at=t0,
+                btc_lock_state=BtcLockState.LOCKED,
+                risk_level=MarketRiskLevel.CAUTION,
+                btc_price=46_500.0,
+                btc_daily_ema10=52_600.0,
+                btc_daily_ema20=57_300.0,
+                btc_change_24h_pct=7.4,
+                fear_greed_value=8,
+                global_market_cap_change_24h_pct=-2.0,
+                universe_breadth_pct=100.0,
+                reasons=("BTC debajo de EMA10",),
+                locked_symbols=("BTCUSDT", "ETHUSDT"),
+                unlocked_symbols=(),
+                swing_approved_symbols=(),
+            )
+            orch.set_market_intelligence(intel_report)
+
+            def build_rising_candles(sym: str, base_p: float) -> list[Candle]:
+                items: list[Candle] = []
+                for idx in range(90):
+                    open_t = t0 + timedelta(minutes=15 * idx)
+                    close_t = open_t + timedelta(minutes=15)
+                    price = base_p * (1.0 + (0.0006 * idx))
+                    items.append(
+                        Candle(
+                            symbol=sym,
+                            open_time=open_t,
+                            close_time=close_t,
+                            open_price=price * 0.999,
+                            high_price=price * 1.001,
+                            low_price=price * 0.998,
+                            close_price=price,
+                            volume=1000.0,
+                            is_closed=True,
+                        )
+                    )
+                return items
+
+            btc_candles = build_rising_candles("BTCUSDT", 44_000.0)
+            eth_candles = build_rising_candles("ETHUSDT", 1_380.0)
+            for c in btc_candles[:-1]:
+                orch._upsert_candle(c)
+            for c in eth_candles[:-1]:
+                orch._upsert_candle(c)
+
+            def mock_signal(candles: list[Candle], symbol: str, config: object) -> (
+                MarketSignal
+            ):
+                last = candles[-1]
+                return MarketSignal(
+                    symbol=symbol,
+                    evaluated_at=last.close_time,
+                    signal_type=SignalType.BUY,
+                    reference_price=last.close_price,
+                    stop_loss_price=last.close_price * 0.98,
+                    take_profit_price=last.close_price * 1.02,
+                    atr_value=last.close_price * 0.005,
+                    rsi_value=45.0,
+                    fast_ema=last.close_price * 1.005,
+                    slow_ema=last.close_price * 0.995,
+                )
+
+            monkeypatch.setattr(
+                "crypto_paper_trader.orchestration.evaluate_market_signal",
+                mock_signal,
+            )
+
+            orch.process_candle_event(btc_candles[-1])
+            assert engine.has_position("BTCUSDT") is False
+
+            orch.process_candle_event(eth_candles[-1])
+            eth_pos = engine.get_open_position("ETHUSDT")
+            assert eth_pos is not None
+            assert eth_pos.take_profit_price == pytest.approx(1691.49)
+        finally:
+            ledger.close()
+
+
+def test_ntfy_access_token_sends_bearer_authorization_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify NtfyNotificationService attaches Bearer token header when configured."""
+    import httpx
+
+    from crypto_paper_trader.notifications import NtfyNotificationService
+
+    captured_headers: dict[str, str] = {}
+
+    def mock_post(
+        self: object,
+        url: str,
+        content: bytes = b"",
+        headers: dict[str, str] | None = None,
+        **kwargs: object,
+    ) -> httpx.Response:
+        if headers:
+            captured_headers.update(headers)
+        return httpx.Response(status_code=200, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.Client, "post", mock_post)
+    service = NtfyNotificationService(
+        topic="test_topic", access_token="tk_sample123"
+    )
+    assert service.send_alert("Test token auth", is_critical=True) is True
+    assert captured_headers.get("Authorization") == "Bearer tk_sample123"

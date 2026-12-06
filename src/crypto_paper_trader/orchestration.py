@@ -128,6 +128,55 @@ class RealTimeTradingOrchestrator:
             )
         return True, ""
 
+    def _evaluate_rebound_lock_override(
+        self,
+        symbol: str,
+        rolling_candles: Sequence[Candle],
+        signal: MarketSignal,
+    ) -> tuple[bool, str]:
+        """Confirm short-term rebound structure to bypass 3-day lock safely.
+
+        Args:
+            symbol: Candidate trading pair symbol.
+            rolling_candles: Chronological buffered 15m candles for the symbol.
+            signal: Evaluated BUY MarketSignal.
+
+        Returns:
+            Tuple of (approved, diagnostic_reason).
+        """
+        if not self._config.risk.enable_rebound_lock_override:
+            return False, ""
+        if self._config.risk.max_loss_per_position_usdt <= 0.0:
+            return False, ""
+        if symbol.upper() == "BTCUSDT":
+            return False, ""
+        if len(rolling_candles) < 84:
+            return False, ""
+        if signal.fast_ema <= signal.slow_ema:
+            return False, ""
+
+        alpha = 2.0 / (84.0 + 1.0)
+        ema_84 = rolling_candles[0].close_price
+        for item in rolling_candles[1:]:
+            ema_84 = (alpha * item.close_price) + ((1.0 - alpha) * ema_84)
+
+        last_close = rolling_candles[-1].close_price
+        if last_close <= (ema_84 * 1.002):
+            return False, ""
+
+        ref_6h_close = rolling_candles[-25].close_price
+        if ref_6h_close <= 0.0:
+            return False, ""
+        gain_6h = (last_close - ref_6h_close) / ref_6h_close
+        if gain_6h < self._config.risk.rebound_override_min_6h_gain_ratio:
+            return False, ""
+
+        detail = (
+            f"close={format_price(last_close)} > ema84={format_price(ema_84)}, "
+            f"6h={gain_6h * 100.0:+.2f}%"
+        )
+        return True, detail
+
     def set_macro_regime(self, regime: MacroMarketRegime) -> None:
         """Update the active macro market regime classification.
 
@@ -352,8 +401,15 @@ class RealTimeTradingOrchestrator:
             )
 
         has_pos_for_symbol = self._engine.has_position(target_symbol)
+        can_rebound_override_symbol = (
+            self._config.risk.enable_rebound_lock_override
+            and self._config.risk.max_loss_per_position_usdt > 0.0
+            and target_symbol != "BTCUSDT"
+        )
         can_enter_symbol = self._engine.can_open_or_dca_symbol(
-            target_symbol, candle.close_price
+            target_symbol,
+            candle.close_price,
+            allow_rebound_override=can_rebound_override_symbol,
         )
         if (
             self._multi_symbol_mode
@@ -426,8 +482,11 @@ class RealTimeTradingOrchestrator:
                 config=self._config.strategy,
             )
 
+        rebound_override_approved = False
         can_enter_now = self._engine.can_open_or_dca_symbol(
-            target_symbol, candle.close_price
+            target_symbol,
+            candle.close_price,
+            allow_rebound_override=can_rebound_override_symbol,
         )
         if (
             signal.signal_type == SignalType.BUY
@@ -440,7 +499,20 @@ class RealTimeTradingOrchestrator:
             signal.signal_type == SignalType.BUY
             and target_symbol in self._buy_blocked_symbols
         ):
-            if target_symbol == "BTCUSDT":
+            override_ok, override_detail = self._evaluate_rebound_lock_override(
+                symbol=target_symbol,
+                rolling_candles=rolling_candles,
+                signal=signal,
+            )
+            if override_ok:
+                rebound_override_approved = True
+                logger.info(
+                    "Permitted confirmed rebound BUY override on %s despite "
+                    "3-day lock (%s).",
+                    signal.symbol,
+                    override_detail,
+                )
+            elif target_symbol == "BTCUSDT":
                 reason_msg = (
                     "; ".join(self._btc_lock_reasons)
                     if self._btc_lock_reasons
@@ -451,13 +523,14 @@ class RealTimeTradingOrchestrator:
                     signal.symbol,
                     reason_msg,
                 )
+                signal = replace(signal, signal_type=SignalType.HOLD)
             else:
                 logger.info(
                     "Suppressed BUY signal on %s: 3-day stabilization lock active "
                     "(waiting for 3d higher low + close above daily EMA10).",
                     signal.symbol,
                 )
-            signal = replace(signal, signal_type=SignalType.HOLD)
+                signal = replace(signal, signal_type=SignalType.HOLD)
 
         active_cooldown_deadline = (
             self._cooldown_until_by_symbol.get(target_symbol, 0.0)
@@ -491,6 +564,8 @@ class RealTimeTradingOrchestrator:
                 and (
                     not self._qualified_symbols
                     or target_symbol in self._qualified_symbols
+                    or self._engine.has_active_recovery_target(target_symbol)
+                    or rebound_override_approved
                 )
                 and candle.close_price > candle.open_price
                 and signal.fast_ema >= (signal.slow_ema * 0.9950)
@@ -598,7 +673,9 @@ class RealTimeTradingOrchestrator:
         tm_win_prob: float | None = None
         tm_alloc: float | None = None
         can_enter_now = self._engine.can_open_or_dca_symbol(
-            target_symbol, candle.close_price
+            target_symbol,
+            candle.close_price,
+            allow_rebound_override=rebound_override_approved,
         )
         if (
             protective_exit is None
@@ -607,7 +684,10 @@ class RealTimeTradingOrchestrator:
             and self._config.risk.enable_time_machine_gate
         ):
             planned_role = (
-                self._engine.resolve_next_slot_role(target_symbol) or SlotRole.SCALP
+                self._engine.resolve_next_slot_role(
+                    target_symbol, allow_rebound_override=rebound_override_approved
+                )
+                or SlotRole.SCALP
             )
             tm_report = run_time_machine_simulation(
                 candles=rolling_candles,
@@ -649,6 +729,7 @@ class RealTimeTradingOrchestrator:
                 signal=signal,
                 win_probability_pct=tm_win_prob,
                 allocation_fraction=tm_alloc,
+                allow_rebound_override=rebound_override_approved,
             )
             if signal_exec is not None and signal_exec.side == OrderSide.BUY:
                 self._last_portfolio_buy_ts = candle.close_time.timestamp()
