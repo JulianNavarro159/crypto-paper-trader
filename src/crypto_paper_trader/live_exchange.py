@@ -331,6 +331,16 @@ class BinanceSpotAuthenticatedClient:
                         )
                         time.sleep(2.0)
                         continue
+                    if is_order_post and response.status_code == 400:
+                        logger.warning(
+                            "Binance order POST returned HTTP 400 on %s (%s); "
+                            "failing fast without cluster failover.",
+                            base_url,
+                            response.text,
+                        )
+                        raise LiveExchangeExecutionError(
+                            f"HTTP 400 Bad Request: {response.text}"
+                        )
                     response.raise_for_status()
                     data = response.json()
                     if isinstance(data, dict):

@@ -597,6 +597,7 @@ class RealTimeTradingOrchestrator:
             and self._qualified_symbols
             and target_symbol not in self._qualified_symbols
             and not self._engine.has_active_recovery_target(target_symbol)
+            and not rebound_override_approved
         ):
             logger.info(
                 "Suppressed BUY signal on %s: symbol not in top qualified "

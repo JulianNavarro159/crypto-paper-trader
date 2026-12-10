@@ -4757,3 +4757,179 @@ def test_ntfy_access_token_sends_bearer_authorization_header(
     )
     assert service.send_alert("Test token auth", is_critical=True) is True
     assert captured_headers.get("Authorization") == "Bearer tk_sample123"
+
+
+def test_rebound_override_bypasses_single_coin_qualified_ranking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify confirmed rebound override buys non-qualified altcoins safely."""
+    from crypto_paper_trader.market_intelligence import (
+        BtcLockState,
+        MarketIntelligenceReport,
+        MarketRiskLevel,
+    )
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "rebound_qualified.db"
+        ledger = LedgerRepository(db_path=db_path)
+        try:
+            cfg = TradingSystemConfig(
+                capital=CapitalConfig(
+                    initial_capital_cop=90_000.0, cop_per_usdt_rate=3_485.0
+                ),
+                risk=replace(
+                    RiskConfig.spot_dual_scalp_and_swing(
+                        max_loss_per_position_usdt=0.57,
+                        enable_universal_3d_stabilization_lock=True,
+                        enable_rebound_lock_override=True,
+                        rebound_override_min_6h_gain_ratio=0.010,
+                        enable_anti_trap_24h_filter=False,
+                    ),
+                    enable_time_machine_gate=False,
+                ),
+                ledger_db_path=db_path,
+            )
+            engine = PaperTradingEngine(
+                capital_config=cfg.capital,
+                exchange_config=cfg.exchange,
+                risk_config=cfg.risk,
+                ledger=ledger,
+            )
+            provider = BinanceMarketDataClient(
+                config=cfg.exchange, symbols=("SOLUSDT", "PEPEUSDT", "BTCUSDT")
+            )
+            orch = RealTimeTradingOrchestrator(
+                config=cfg,
+                market_data_provider=provider,
+                trading_engine=engine,
+                multi_symbol_mode=True,
+            )
+            t0 = datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc)
+            intel_report = MarketIntelligenceReport(
+                evaluated_at=t0,
+                btc_lock_state=BtcLockState.LOCKED,
+                risk_level=MarketRiskLevel.PANIC,
+                btc_price=47_600.0,
+                btc_daily_ema10=50_200.0,
+                btc_daily_ema20=54_300.0,
+                btc_change_24h_pct=-5.7,
+                fear_greed_value=5,
+                global_market_cap_change_24h_pct=3.6,
+                universe_breadth_pct=7.1,
+                reasons=("BTC debajo de EMA10",),
+                locked_symbols=("BTCUSDT", "SOLUSDT"),
+                unlocked_symbols=("PEPEUSDT",),
+                swing_approved_symbols=("PEPEUSDT",),
+            )
+            orch.set_market_intelligence(intel_report)
+            orch.set_qualified_symbols({"PEPEUSDT"})
+
+            sol_candles: list[Candle] = []
+            for idx in range(90):
+                open_t = t0 + timedelta(minutes=15 * idx)
+                close_t = open_t + timedelta(minutes=15)
+                price = 60.0 * (1.0 + (0.0006 * idx))
+                sol_candles.append(
+                    Candle(
+                        symbol="SOLUSDT",
+                        open_time=open_t,
+                        close_time=close_t,
+                        open_price=price * 0.999,
+                        high_price=price * 1.001,
+                        low_price=price * 0.998,
+                        close_price=price,
+                        volume=1000.0,
+                        is_closed=True,
+                    )
+                )
+            for c in sol_candles[:-1]:
+                orch._upsert_candle(c)
+
+            def mock_signal(
+                candles: list[Candle], symbol: str, config: object
+            ) -> MarketSignal:
+                last = candles[-1]
+                return MarketSignal(
+                    symbol=symbol,
+                    evaluated_at=last.close_time,
+                    signal_type=SignalType.BUY,
+                    reference_price=last.close_price,
+                    stop_loss_price=last.close_price * 0.98,
+                    take_profit_price=last.close_price * 1.02,
+                    atr_value=last.close_price * 0.005,
+                    rsi_value=45.0,
+                    fast_ema=last.close_price * 1.005,
+                    slow_ema=last.close_price * 0.995,
+                )
+
+            monkeypatch.setattr(
+                "crypto_paper_trader.orchestration.evaluate_market_signal",
+                mock_signal,
+            )
+
+            orch.process_candle_event(sol_candles[-1])
+            assert engine.has_position("SOLUSDT") is True
+        finally:
+            ledger.close()
+
+
+def test_micro_price_live_breakeven_floor_includes_tick_spread_cushion() -> None:
+    """Verify micro-priced coins add 0.30% tick cushion to live safety floor."""
+    from crypto_paper_trader.execution import compute_no_loss_exit_levels
+
+    safety_floor, _ = compute_no_loss_exit_levels(
+        entry_price=0.00000367,
+        quantity=2_811_898.0,
+        notional_usdt=10.3197,
+        taker_fee_rate=0.001,
+        min_target_net_profit_usdt=0.002,
+        include_live_spread_cushion=True,
+        min_floor_net_profit_usdt=0.002,
+    )
+    assert safety_floor >= 0.000003688
+
+
+def test_order_post_http_400_fails_fast_without_six_cluster_failover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify HTTP 400 on order POST fails fast once and retries with free balance."""
+    import httpx
+
+    from crypto_paper_trader.live_exchange import BinanceSpotAuthenticatedClient
+
+    post_calls = 0
+
+    def mock_post(self: object, url: str, **kwargs: object) -> httpx.Response:
+        nonlocal post_calls
+        post_calls += 1
+        req = httpx.Request("POST", url)
+        if post_calls == 1:
+            return httpx.Response(
+                status_code=400,
+                text='{"code":-2010,"msg":"Account has insufficient balance."}',
+                request=req,
+            )
+        return httpx.Response(
+            status_code=200,
+            json={"executedQty": "3920000.00", "cummulativeQuoteQty": "14.4256"},
+            request=req,
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", mock_post)
+    client = BinanceSpotAuthenticatedClient(
+        config=ExchangeConfig(),
+        api_key="test_key",
+        api_secret="test_secret",
+    )
+    monkeypatch.setattr(client, "fetch_symbol_step_size", lambda sym: "1.00000000")
+    monkeypatch.setattr(
+        client, "fetch_available_asset_balance", lambda asset: 3920000.0
+    )
+
+    res = client.place_market_sell_by_quantity(
+        symbol="PEPEUSDT",
+        quantity=3923447.0,
+        client_order_id="test-pepe-400-fast",
+    )
+    assert post_calls == 2
+    assert res["executedQty"] == "3920000.00"

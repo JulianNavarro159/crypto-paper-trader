@@ -80,6 +80,8 @@ def compute_no_loss_exit_levels(
     raw_floor_price = (
         effective_cost_usdt + floor_profit_usdt + floor_guard_usdt
     ) / net_denom
+    if include_live_spread_cushion and entry_price < 0.001:
+        raw_floor_price = raw_floor_price * 1.0030
     safety_floor_price = round(max(entry_price, raw_floor_price), 10)
 
     target_guard_usdt = 0.0010 if target_profit_usdt <= 0.01 else 0.0015
