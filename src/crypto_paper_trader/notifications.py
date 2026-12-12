@@ -313,7 +313,7 @@ def translate_exit_reason(reason: str) -> str:
         "PARTIAL_UNLOCK": "Liberacion parcial 50% para activar rotacion en otra moneda",
         "SMART_DCA": "Compra de refuerzo inteligente (promedio a la baja)",
         "STOP_LOSS": (
-            "Tope maximo de perdida (~2,000 COP) activado para proteger tu capital"
+            "Tope maximo de perdida activado para proteger tu capital"
         ),
         "SIGNAL_REVERSAL": "Mercado sin fuerza; venta para asegurar ganancias",
         "TRAILING_STOP": "Ganancia protegida antes de un cambio de tendencia",

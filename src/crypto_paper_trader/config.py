@@ -187,6 +187,7 @@ class RiskConfig:
     enable_panic_cash_reserve: bool = False
     panic_reserve_fear_greed_threshold: int = 25
     max_loss_per_position_usdt: float = 0.0
+    max_loss_overrides_usdt: tuple[tuple[str, float], ...] = ()
     apply_max_loss_to_reconciled: bool = False
     stop_loss_cooldown_seconds: float = 900.0
     recovery_target_prices: tuple[tuple[str, float], ...] = ()
@@ -325,6 +326,7 @@ class RiskConfig:
         enable_drawdown_breakeven_escape: bool = False,
         drawdown_escape_trigger_ratio: float = 0.030,
         max_loss_per_position_usdt: float = 0.0,
+        max_loss_overrides_usdt: tuple[tuple[str, float], ...] = (),
         apply_max_loss_to_reconciled: bool = False,
         stop_loss_cooldown_seconds: float = 900.0,
         recovery_target_prices: tuple[tuple[str, float], ...] = (),
@@ -368,6 +370,8 @@ class RiskConfig:
             drawdown_escape_trigger_ratio: Drawdown ratio arming breakeven recovery.
             max_loss_per_position_usdt: Optional hard net USDT stop-loss cap per
                 position (0.0 disables emergency stop-loss in no-loss spot mode).
+            max_loss_overrides_usdt: Optional per-symbol (symbol, max_loss_usdt)
+                overrides for volatile assets needing wider room.
             apply_max_loss_to_reconciled: Apply max_loss_per_position_usdt to
                 startup-reconciled Spot holdings.
             stop_loss_cooldown_seconds: Per-symbol buy cooldown after a STOP_LOSS.
@@ -430,6 +434,7 @@ class RiskConfig:
             enable_panic_cash_reserve=enable_panic_cash_reserve,
             panic_reserve_fear_greed_threshold=panic_reserve_fear_greed_threshold,
             max_loss_per_position_usdt=max_loss_per_position_usdt,
+            max_loss_overrides_usdt=max_loss_overrides_usdt,
             apply_max_loss_to_reconciled=apply_max_loss_to_reconciled,
             stop_loss_cooldown_seconds=stop_loss_cooldown_seconds,
             recovery_target_prices=recovery_target_prices,

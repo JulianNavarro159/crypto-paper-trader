@@ -549,6 +549,7 @@ async def run_application(args: argparse.Namespace) -> None:
             enable_drawdown_breakeven_escape=True,
             drawdown_escape_trigger_ratio=0.020,
             max_loss_per_position_usdt=0.57,
+            max_loss_overrides_usdt=(("PEPEUSDT", 1.15),),
             apply_max_loss_to_reconciled=True,
             stop_loss_cooldown_seconds=7200.0,
             recovery_target_prices=(

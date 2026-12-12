@@ -4933,3 +4933,83 @@ def test_order_post_http_400_fails_fast_without_six_cluster_failover(
     )
     assert post_calls == 2
     assert res["executedQty"] == "3920000.00"
+
+
+def test_pepe_max_loss_override_4000_cop_vs_default_2000_cop() -> None:
+    """Verify PEPEUSDT uses 1.15 USDT (~4,000 COP) cap while others stay at 0.57."""
+    from crypto_paper_trader.domain import Position, SlotRole
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "pepe_override.db"
+        ledger = LedgerRepository(db_path=db_path)
+        try:
+            t0 = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+            pepe_pos = Position(
+                position_id="reconciled-pepeusdt",
+                symbol="PEPEUSDT",
+                opened_at=t0 - timedelta(hours=4),
+                entry_price=0.00000363,
+                quantity=3_996_000.0,
+                notional_usdt=14.5055,
+                entry_fee_usdt=0.0145,
+                stop_loss_price=0.00000365,
+                take_profit_price=0.00000371,
+                peak_price=0.00000363,
+                slot_role=SlotRole.SWING,
+                target_net_profit_usdt=0.29,
+                trough_price=0.00000363,
+            )
+            ledger.save_open_position_for_symbol(pepe_pos)
+            risk_cfg = RiskConfig.spot_dual_scalp_and_swing(
+                max_loss_per_position_usdt=0.57,
+                max_loss_overrides_usdt=(("PEPEUSDT", 1.15),),
+                apply_max_loss_to_reconciled=True,
+            )
+            engine = PaperTradingEngine(
+                capital_config=CapitalConfig(
+                    initial_capital_cop=90_000.0, cop_per_usdt_rate=3_485.0
+                ),
+                exchange_config=ExchangeConfig(symbol="PEPEUSDT", taker_fee_rate=0.001),
+                risk_config=risk_cfg,
+                ledger=ledger,
+            )
+
+            assert (
+                engine.evaluate_protective_exits(
+                    current_price=0.00000348,
+                    timestamp=t0,
+                    symbol="PEPEUSDT",
+                )
+                is None
+            )
+
+            pepe_stop = engine.evaluate_protective_exits(
+                current_price=0.00000333,
+                timestamp=t0 + timedelta(minutes=15),
+                symbol="PEPEUSDT",
+            )
+            assert pepe_stop is not None
+            assert pepe_stop.reason == ExitReason.STOP_LOSS.value
+
+            doge_sig = MarketSignal(
+                symbol="DOGEUSDT",
+                evaluated_at=t0 + timedelta(minutes=20),
+                signal_type=SignalType.BUY,
+                reference_price=0.0500,
+                stop_loss_price=0.0490,
+                take_profit_price=0.0510,
+                atr_value=0.0005,
+                rsi_value=45.0,
+                fast_ema=0.0500,
+                slow_ema=0.0495,
+            )
+            assert engine.process_signal(doge_sig) is not None
+            doge_stop = engine.evaluate_protective_exits(
+                current_price=0.0440,
+                timestamp=t0 + timedelta(minutes=25),
+                symbol="DOGEUSDT",
+            )
+            assert doge_stop is not None
+            assert doge_stop.reason == ExitReason.STOP_LOSS.value
+        finally:
+            ledger.close()

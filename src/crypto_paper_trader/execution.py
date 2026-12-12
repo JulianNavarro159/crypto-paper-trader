@@ -631,6 +631,11 @@ class PaperTradingEngine:
             if price > 0.0
         }
         self._completed_recovery_symbols: set[str] = set()
+        self._max_loss_overrides_usdt: dict[str, float] = {
+            sym.upper(): cap
+            for sym, cap in risk_config.max_loss_overrides_usdt
+            if cap >= 0.0
+        }
         loaded_positions = self._ledger.fetch_all_open_positions()
         self._open_positions: dict[str, Position] = {
             pos.symbol.upper(): pos for pos in loaded_positions
@@ -881,7 +886,10 @@ class PaperTradingEngine:
 
     def _compute_hard_stop_loss_price(self, pos: Position) -> float | None:
         """Compute emergency stop-loss price capping net loss per position."""
-        max_loss = self._risk_config.max_loss_per_position_usdt
+        max_loss = self._max_loss_overrides_usdt.get(
+            pos.symbol.upper(),
+            self._risk_config.max_loss_per_position_usdt,
+        )
         if max_loss <= 0.0:
             return None
         if (
