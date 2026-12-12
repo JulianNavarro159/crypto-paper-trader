@@ -267,6 +267,58 @@ def select_swing_candidate_symbols(
     return {ordered[0].symbol.upper()}
 
 
+def select_adaptive_wide_stop_symbols(
+    rankings: Sequence[AssetProjectionScore],
+    candles_by_symbol: dict[str, Sequence[Candle]],
+    blocked_symbols: set[str] | None = None,
+    min_atr_volatility_pct: float = 0.55,
+    min_range_24h_pct: float = 4.5,
+    min_win_rate_pct: float = 60.0,
+    min_closed_trades: int = 2,
+) -> set[str]:
+    """Identify volatile coins with winning recent backtests for wider stop-loss.
+
+    Args:
+        rankings: Sorted sequence of AssetProjectionScore objects.
+        candles_by_symbol: Historical 15m candles keyed by uppercase symbol.
+        blocked_symbols: Optional uppercase symbols currently blocked from buys.
+        min_atr_volatility_pct: Minimum 15m ATR percentage qualifying as volatile.
+        min_range_24h_pct: Minimum 24h high-low range percentage qualifying.
+        min_win_rate_pct: Minimum historical win rate required.
+        min_closed_trades: Minimum sample size of closed backtest trades.
+
+    Returns:
+        Set of uppercase symbol strings qualified for adaptive wide stop-loss.
+    """
+    if not rankings:
+        return set()
+    blocked_upper = {sym.upper() for sym in (blocked_symbols or set())}
+    selected: set[str] = set()
+    for item in rankings:
+        sym = item.symbol.upper()
+        if sym in blocked_upper or item.composite_score <= 0.0:
+            continue
+        if (
+            item.closed_trades < min_closed_trades
+            or item.win_rate_pct < min_win_rate_pct
+            or item.historical_return_pct <= 0.0
+        ):
+            continue
+        is_volatile = item.atr_volatility_pct >= min_atr_volatility_pct
+        if not is_volatile:
+            candles = candles_by_symbol.get(sym, ())
+            if len(candles) >= 20:
+                window = candles[-96:]
+                low_24h = min(c.low_price for c in window)
+                high_24h = max(c.high_price for c in window)
+                if low_24h > 0.0:
+                    range_24h_pct = ((high_24h - low_24h) / low_24h) * 100.0
+                    is_volatile = range_24h_pct >= min_range_24h_pct
+        if is_volatile:
+            selected.add(sym)
+    return selected
+
+
 def run_multi_asset_rotation_backtest(
     candles_by_symbol: dict[str, Sequence[Candle]],
     config: TradingSystemConfig,

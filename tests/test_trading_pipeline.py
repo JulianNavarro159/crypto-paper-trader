@@ -5013,3 +5013,167 @@ def test_pepe_max_loss_override_4000_cop_vs_default_2000_cop() -> None:
             assert doge_stop.reason == ExitReason.STOP_LOSS.value
         finally:
             ledger.close()
+
+
+def test_select_adaptive_wide_stop_symbols_filters_volatile_winners_only() -> None:
+    """Verify adaptive 4,000 COP stop selects volatile winning coins only."""
+    from crypto_paper_trader.scanner import (
+        AssetProjectionScore,
+        select_adaptive_wide_stop_symbols,
+    )
+
+    rankings = [
+        AssetProjectionScore(
+            symbol="WIFUSDT",
+            category="HIGH_VOLATILITY",
+            current_price=0.20,
+            atr_volatility_pct=0.72,
+            historical_return_pct=1.4,
+            win_rate_pct=75.0,
+            profit_factor=2.1,
+            closed_trades=4,
+            composite_score=32.0,
+        ),
+        AssetProjectionScore(
+            symbol="LTCUSDT",
+            category="STABLE_CORE",
+            current_price=50.0,
+            atr_volatility_pct=0.20,
+            historical_return_pct=0.8,
+            win_rate_pct=80.0,
+            profit_factor=2.5,
+            closed_trades=3,
+            composite_score=28.0,
+        ),
+        AssetProjectionScore(
+            symbol="AVAXUSDT",
+            category="HIGH_VOLATILITY",
+            current_price=6.0,
+            atr_volatility_pct=0.85,
+            historical_return_pct=-1.2,
+            win_rate_pct=33.0,
+            profit_factor=0.6,
+            closed_trades=3,
+            composite_score=5.0,
+        ),
+    ]
+    selected = select_adaptive_wide_stop_symbols(
+        rankings=rankings,
+        candles_by_symbol={},
+        blocked_symbols=set(),
+    )
+    assert selected == {"WIFUSDT"}
+
+
+def test_adaptive_wide_stop_locked_at_entry_survives_scanner_changes() -> None:
+    """Verify adaptive 1.15 USDT stop-loss locks onto Position at entry time."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "adaptive_lock.db"
+        ledger = LedgerRepository(db_path=db_path)
+        try:
+            risk_cfg = RiskConfig.spot_dual_scalp_and_swing(
+                max_loss_per_position_usdt=0.57,
+                enable_adaptive_wide_stop_loss=True,
+                adaptive_wide_max_loss_usdt=1.15,
+            )
+            engine = PaperTradingEngine(
+                capital_config=CapitalConfig(
+                    initial_capital_cop=90_000.0, cop_per_usdt_rate=3_485.0
+                ),
+                exchange_config=ExchangeConfig(symbol="WIFUSDT", taker_fee_rate=0.001),
+                risk_config=risk_cfg,
+                ledger=ledger,
+            )
+            engine.set_adaptive_wide_stop_symbols({"WIFUSDT"})
+            t0 = datetime(2026, 12, 12, 16, 0, tzinfo=timezone.utc)
+            buy_sig = MarketSignal(
+                symbol="WIFUSDT",
+                evaluated_at=t0,
+                signal_type=SignalType.BUY,
+                reference_price=0.2000,
+                stop_loss_price=0.1950,
+                take_profit_price=0.2100,
+                atr_value=0.002,
+                rsi_value=45.0,
+                fast_ema=0.2000,
+                slow_ema=0.1980,
+            )
+            assert engine.process_signal(buy_sig) is not None
+            pos = engine.get_open_position("WIFUSDT")
+            assert pos is not None
+            assert pos.max_loss_usdt == pytest.approx(1.15)
+
+            persisted = ledger.fetch_all_open_positions()
+            assert len(persisted) == 1
+            assert persisted[0].max_loss_usdt == pytest.approx(1.15)
+
+            engine.set_adaptive_wide_stop_symbols(set())
+            mid_drop = pos.entry_price * (1.0 - (0.70 / pos.notional_usdt))
+            assert (
+                engine.evaluate_protective_exits(
+                    current_price=mid_drop,
+                    timestamp=t0 + timedelta(minutes=15),
+                    symbol="WIFUSDT",
+                )
+                is None
+            )
+
+            deep_drop = pos.entry_price * (1.0 - (1.25 / pos.notional_usdt))
+            stop_exec = engine.evaluate_protective_exits(
+                current_price=deep_drop,
+                timestamp=t0 + timedelta(minutes=30),
+                symbol="WIFUSDT",
+            )
+            assert stop_exec is not None
+            assert stop_exec.reason == ExitReason.STOP_LOSS.value
+        finally:
+            ledger.close()
+
+
+def test_three_slot_swing_cap_preserves_scalp_liquidity_and_balanced_rebound() -> None:
+    """Verify SWING caps near 44% in 3-slot mode leaving cash for 2 SCALP slots."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "three_slot_cap.db"
+        ledger = LedgerRepository(db_path=db_path)
+        try:
+            risk_cfg = RiskConfig.spot_dual_scalp_and_swing(
+                max_concurrent_positions=3,
+                swing_slot_count=1,
+                swing_allocation_fraction=0.44,
+                max_loss_per_position_usdt=0.57,
+            )
+            engine = PaperTradingEngine(
+                capital_config=CapitalConfig(
+                    initial_capital_cop=80_000.0, cop_per_usdt_rate=3_485.0
+                ),
+                exchange_config=ExchangeConfig(symbol="SOLUSDT", taker_fee_rate=0.001),
+                risk_config=risk_cfg,
+                ledger=ledger,
+            )
+            engine.set_swing_candidate_symbols({"NEARUSDT"})
+            t0 = datetime(2026, 12, 12, 16, 0, tzinfo=timezone.utc)
+
+            for idx, (sym, price) in enumerate(
+                (("NEARUSDT", 3.00), ("SOLUSDT", 60.0), ("ADAUSDT", 0.20))
+            ):
+                sig = MarketSignal(
+                    symbol=sym,
+                    evaluated_at=t0 + timedelta(minutes=idx * 20),
+                    signal_type=SignalType.BUY,
+                    reference_price=price,
+                    stop_loss_price=price * 0.98,
+                    take_profit_price=price * 1.02,
+                    atr_value=price * 0.005,
+                    rsi_value=45.0,
+                    fast_ema=price * 1.002,
+                    slow_ema=price * 0.998,
+                )
+                exec_res = engine.process_signal(sig)
+                assert exec_res is not None
+
+            assert len(engine.active_positions) == 3
+            near_pos = engine.get_open_position("NEARUSDT")
+            assert near_pos is not None
+            assert near_pos.notional_usdt <= 11.0
+        finally:
+            ledger.close()

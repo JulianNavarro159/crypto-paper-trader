@@ -168,7 +168,17 @@ class RealTimeTradingOrchestrator:
         if ref_6h_close <= 0.0:
             return False, ""
         gain_6h = (last_close - ref_6h_close) / ref_6h_close
-        if gain_6h < self._config.risk.rebound_override_min_6h_gain_ratio:
+        required_6h_gain = self._config.risk.rebound_override_min_6h_gain_ratio
+        if len(rolling_candles) >= 60:
+            window_24h = rolling_candles[-96:]
+            low_24h = min(c.low_price for c in window_24h)
+            high_24h = max(c.high_price for c in window_24h)
+            range_24h = high_24h - low_24h
+            if range_24h > 1e-12:
+                pos_in_24h = (last_close - low_24h) / range_24h
+                if pos_in_24h > 0.55:
+                    required_6h_gain = max(0.010, required_6h_gain)
+        if gain_6h < required_6h_gain:
             return False, ""
 
         detail = (
@@ -215,6 +225,14 @@ class RealTimeTradingOrchestrator:
             filtered = filtered & self._strict_swing_approved_symbols
         self._swing_candidate_symbols = filtered
         self._engine.set_swing_candidate_symbols(self._swing_candidate_symbols)
+
+    def set_adaptive_wide_stop_symbols(self, symbols: set[str]) -> None:
+        """Configure volatile winning symbols eligible for adaptive wide stop-loss.
+
+        Args:
+            symbols: Set of uppercase symbol identifiers approved for wide stops.
+        """
+        self._engine.set_adaptive_wide_stop_symbols(symbols)
 
     def set_market_intelligence(self, report: MarketIntelligenceReport) -> None:
         """Apply 3-day stabilization locks and market intelligence state to engine.

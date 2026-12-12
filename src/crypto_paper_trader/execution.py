@@ -227,7 +227,8 @@ class LedgerRepository:
                 is_partially_closed INTEGER NOT NULL DEFAULT 0,
                 slot_role TEXT NOT NULL DEFAULT 'SCALP',
                 target_net_profit_usdt REAL NOT NULL DEFAULT 0.0,
-                trough_price REAL NOT NULL DEFAULT 0.0
+                trough_price REAL NOT NULL DEFAULT 0.0,
+                max_loss_usdt REAL NOT NULL DEFAULT 0.0
             )
             """
         )
@@ -242,6 +243,8 @@ class LedgerRepository:
             "ADD COLUMN target_net_profit_usdt REAL NOT NULL DEFAULT 0.0",
             "ALTER TABLE open_positions "
             "ADD COLUMN trough_price REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE open_positions "
+            "ADD COLUMN max_loss_usdt REAL NOT NULL DEFAULT 0.0",
         )
         for statement in migration_statements:
             try:
@@ -274,8 +277,9 @@ class LedgerRepository:
                 is_partially_closed,
                 slot_role,
                 target_net_profit_usdt,
-                trough_price
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                trough_price,
+                max_loss_usdt
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 position.position_id,
@@ -292,6 +296,7 @@ class LedgerRepository:
                 position.slot_role.value,
                 position.target_net_profit_usdt,
                 position.trough_price,
+                position.max_loss_usdt,
             ),
         )
         connection.commit()
@@ -313,6 +318,7 @@ class LedgerRepository:
             slot_role = SlotRole.SCALP
         target_profit = float(row[12]) if len(row) > 12 else 0.0
         trough_price = float(row[13]) if len(row) > 13 else 0.0
+        max_loss_usdt = float(row[14]) if len(row) > 14 else 0.0
         return Position(
             position_id=str(row[0]),
             symbol=str(row[1]),
@@ -328,6 +334,7 @@ class LedgerRepository:
             slot_role=slot_role,
             target_net_profit_usdt=target_profit,
             trough_price=trough_price,
+            max_loss_usdt=max_loss_usdt,
         )
 
     def fetch_open_position(self) -> Position | None:
@@ -353,7 +360,8 @@ class LedgerRepository:
                 is_partially_closed,
                 slot_role,
                 target_net_profit_usdt,
-                trough_price
+                trough_price,
+                max_loss_usdt
             FROM open_positions
             LIMIT 1
             """
@@ -391,8 +399,9 @@ class LedgerRepository:
                 is_partially_closed,
                 slot_role,
                 target_net_profit_usdt,
-                trough_price
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                trough_price,
+                max_loss_usdt
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 position.position_id,
@@ -409,6 +418,7 @@ class LedgerRepository:
                 position.slot_role.value,
                 position.target_net_profit_usdt,
                 position.trough_price,
+                position.max_loss_usdt,
             ),
         )
         connection.commit()
@@ -449,7 +459,8 @@ class LedgerRepository:
                 is_partially_closed,
                 slot_role,
                 target_net_profit_usdt,
-                trough_price
+                trough_price,
+                max_loss_usdt
             FROM open_positions
             ORDER BY opened_at ASC
             """
@@ -636,6 +647,7 @@ class PaperTradingEngine:
             for sym, cap in risk_config.max_loss_overrides_usdt
             if cap >= 0.0
         }
+        self._adaptive_wide_stop_symbols: set[str] = set()
         loaded_positions = self._ledger.fetch_all_open_positions()
         self._open_positions: dict[str, Position] = {
             pos.symbol.upper(): pos for pos in loaded_positions
@@ -773,6 +785,14 @@ class PaperTradingEngine:
             if sym.upper() not in self._buy_blocked_symbols
         }
 
+    def set_adaptive_wide_stop_symbols(self, symbols: set[str]) -> None:
+        """Configure volatile winning symbols eligible for wider entry stop-loss.
+
+        Args:
+            symbols: Set of uppercase symbols qualifying for adaptive wide stop.
+        """
+        self._adaptive_wide_stop_symbols = {sym.upper() for sym in symbols}
+
     def set_effective_max_concurrent_positions(self, limit: int | None) -> None:
         """Override active concurrent slot cap dynamically for panic cash reserves.
 
@@ -884,11 +904,27 @@ class PaperTradingEngine:
         """Return True when symbol has an active recovery rebound target."""
         return self.get_recovery_target_price(symbol) is not None
 
+    def _resolve_entry_max_loss_usdt(self, symbol: str) -> float:
+        """Resolve the hard stop-loss USDT cap to lock onto a newly opened position."""
+        upper_sym = symbol.upper()
+        if upper_sym in self._max_loss_overrides_usdt:
+            return self._max_loss_overrides_usdt[upper_sym]
+        if (
+            self._risk_config.enable_adaptive_wide_stop_loss
+            and upper_sym in self._adaptive_wide_stop_symbols
+        ):
+            return self._risk_config.adaptive_wide_max_loss_usdt
+        return self._risk_config.max_loss_per_position_usdt
+
     def _compute_hard_stop_loss_price(self, pos: Position) -> float | None:
         """Compute emergency stop-loss price capping net loss per position."""
-        max_loss = self._max_loss_overrides_usdt.get(
-            pos.symbol.upper(),
-            self._risk_config.max_loss_per_position_usdt,
+        max_loss = (
+            pos.max_loss_usdt
+            if pos.max_loss_usdt > 0.0
+            else self._max_loss_overrides_usdt.get(
+                pos.symbol.upper(),
+                self._risk_config.max_loss_per_position_usdt,
+            )
         )
         if max_loss <= 0.0:
             return None
@@ -1018,7 +1054,7 @@ class PaperTradingEngine:
             max_feasible = (self._available_cash_usdt * 0.96) - reserved_for_scalps
             if max_feasible >= min_safe_slot:
                 proposed = min(target_swing, max_feasible)
-                if remaining_scalps == 0:
+                if max_slots <= 2 and remaining_scalps == 0:
                     proposed = min(
                         max(proposed, self._available_cash_usdt * 0.94),
                         self._available_cash_usdt * 0.96,
@@ -1962,6 +1998,7 @@ class PaperTradingEngine:
         self._total_trades += 1
         self._executed_order_ids.add(client_order_id)
 
+        entry_max_loss = self._resolve_entry_max_loss_usdt(signal.symbol)
         new_pos = Position(
             position_id=position_id,
             symbol=signal.symbol,
@@ -1978,6 +2015,7 @@ class PaperTradingEngine:
                 target_net_profit_usdt if self._risk_config.no_loss_spot_mode else 0.0
             ),
             trough_price=entry_price,
+            max_loss_usdt=entry_max_loss,
         )
         self._persist_position_update(new_pos)
 

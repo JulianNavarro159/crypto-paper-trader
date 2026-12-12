@@ -55,6 +55,7 @@ from crypto_paper_trader.scanner import (
     evaluate_universe_projection,
     fetch_universe_candles,
     run_multi_asset_rotation_backtest,
+    select_adaptive_wide_stop_symbols,
     select_qualified_universe_symbols,
     select_swing_candidate_symbols,
 )
@@ -538,18 +539,20 @@ async def run_application(args: argparse.Namespace) -> None:
             scalp_trailing_arm_ratio=0.0048,
             scalp_trailing_pullback_ratio=0.0035,
             swing_excluded_symbols=("BTCUSDT", "ETHUSDT", "LTCUSDT"),
-            portfolio_entry_stagger_seconds=2700.0,
+            portfolio_entry_stagger_seconds=900.0,
             enable_anti_trap_24h_filter=True,
             max_24h_range_position_ratio=0.72,
             enable_universal_3d_stabilization_lock=True,
             require_strict_swing_uptrend=True,
             stale_breakeven_hours=24.0,
-            enable_panic_cash_reserve=True,
+            enable_panic_cash_reserve=False,
             panic_reserve_fear_greed_threshold=25,
             enable_drawdown_breakeven_escape=True,
             drawdown_escape_trigger_ratio=0.020,
             max_loss_per_position_usdt=0.57,
             max_loss_overrides_usdt=(("PEPEUSDT", 1.15),),
+            enable_adaptive_wide_stop_loss=True,
+            adaptive_wide_max_loss_usdt=1.15,
             apply_max_loss_to_reconciled=True,
             stop_loss_cooldown_seconds=7200.0,
             recovery_target_prices=(
@@ -558,7 +561,7 @@ async def run_application(args: argparse.Namespace) -> None:
             ),
             recovery_breakeven_arm_ratio=0.030,
             enable_rebound_lock_override=True,
-            rebound_override_min_6h_gain_ratio=0.010,
+            rebound_override_min_6h_gain_ratio=0.006,
             full_reset_before_epoch_ms=reset_cutoff_ms,
             btc_buy_lock_mode=btc_lock_mode,
             btc_lock_strict_mode=btc_lock_strict,
@@ -748,6 +751,7 @@ async def run_application(args: argparse.Namespace) -> None:
     initial_universe_candles: dict[str, list[Candle]] = {}
     initial_qualified_symbols: set[str] = set()
     initial_swing_candidates: set[str] = set()
+    initial_adaptive_wide_symbols: set[str] = set()
     intel_service = MarketIntelligenceService(
         exchange_config=config.exchange,
         mode=config.risk.btc_buy_lock_mode,
@@ -818,6 +822,15 @@ async def run_application(args: argparse.Namespace) -> None:
                     for sym in latest_intel_report.swing_approved_symbols
                 }
                 initial_swing_candidates = initial_swing_candidates & strict_initial
+            initial_adaptive_wide_symbols = select_adaptive_wide_stop_symbols(
+                rankings=rankings,
+                candles_by_symbol=initial_universe_candles,
+                blocked_symbols=blocked_initial,
+            )
+            logger.info(
+                "ADAPTIVE WIDE STOP-LOSS (4000 COP) | symbols=%s",
+                sorted(initial_adaptive_wide_symbols) or "NONE",
+            )
             pick_pool = filtered_rankings or rankings
             if pick_pool:
                 non_held = [
@@ -915,6 +928,8 @@ async def run_application(args: argparse.Namespace) -> None:
         orchestrator.set_qualified_symbols(initial_qualified_symbols)
     if initial_swing_candidates:
         orchestrator.set_swing_candidate_symbols(initial_swing_candidates)
+    if initial_adaptive_wide_symbols:
+        orchestrator.set_adaptive_wide_stop_symbols(initial_adaptive_wide_symbols)
     if use_multi_radar:
         for sym_candles in initial_universe_candles.values():
             for seed_candle in sym_candles:
@@ -1038,6 +1053,16 @@ async def run_application(args: argparse.Namespace) -> None:
                             rescan_swing_candidates & strict_rescan
                         )
                     orchestrator.set_swing_candidate_symbols(rescan_swing_candidates)
+                    rescan_adaptive_wide = select_adaptive_wide_stop_symbols(
+                        rankings=rankings,
+                        candles_by_symbol=universe_candles,
+                        blocked_symbols=blocked_rescan,
+                    )
+                    orchestrator.set_adaptive_wide_stop_symbols(rescan_adaptive_wide)
+                    logger.info(
+                        "ADAPTIVE WIDE STOP-LOSS (4000 COP) | symbols=%s",
+                        sorted(rescan_adaptive_wide) or "NONE",
+                    )
                     for sym_candles in universe_candles.values():
                         for seed_candle in sym_candles:
                             orchestrator._upsert_candle(seed_candle)

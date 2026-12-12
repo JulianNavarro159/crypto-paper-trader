@@ -132,6 +132,7 @@ class Position:
     slot_role: SlotRole = SlotRole.SCALP
     target_net_profit_usdt: float = 0.0
     trough_price: float = 0.0
+    max_loss_usdt: float = 0.0
 
 
 @dataclass(frozen=True)
