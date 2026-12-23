@@ -196,6 +196,15 @@ class RiskConfig:
     recovery_breakeven_arm_ratio: float = 0.030
     enable_rebound_lock_override: bool = False
     rebound_override_min_6h_gain_ratio: float = 0.010
+    enable_profit_compounding: bool = False
+    compounding_base_equity_usdt: float = 25.0
+    dynamic_slot_4_equity_usdt: float = 34.0
+    dynamic_slot_5_equity_usdt: float = 45.0
+    swing_early_breakeven_arm_ratio: float = 0.0
+    max_loss_notional_cap_ratio: float = 0.0
+    enable_hot_coin_reinvestment: bool = False
+    hot_coin_boost_multiplier: float = 1.12
+    cold_coin_penalty_multiplier: float = 0.80
 
     @classmethod
     def spot_no_loss_micro_profit(
@@ -337,6 +346,15 @@ class RiskConfig:
         recovery_breakeven_arm_ratio: float = 0.030,
         enable_rebound_lock_override: bool = False,
         rebound_override_min_6h_gain_ratio: float = 0.010,
+        enable_profit_compounding: bool = False,
+        compounding_base_equity_usdt: float = 25.0,
+        dynamic_slot_4_equity_usdt: float = 34.0,
+        dynamic_slot_5_equity_usdt: float = 45.0,
+        swing_early_breakeven_arm_ratio: float = 0.0,
+        max_loss_notional_cap_ratio: float = 0.0,
+        enable_hot_coin_reinvestment: bool = False,
+        hot_coin_boost_multiplier: float = 1.12,
+        cold_coin_penalty_multiplier: float = 0.80,
         full_reset_before_epoch_ms: int = 0,
         btc_buy_lock_mode: str = "AUTO",
         btc_lock_strict_mode: bool = False,
@@ -391,6 +409,17 @@ class RiskConfig:
                 on non-BTC coins despite 3-day lock when hard stop-loss is active.
             rebound_override_min_6h_gain_ratio: Minimum 6h price gain required to
                 confirm a rebound override entry.
+            enable_profit_compounding: Scale profit targets and slots with equity.
+            compounding_base_equity_usdt: Base equity reference for 1.0x scaling.
+            dynamic_slot_4_equity_usdt: Equity threshold unlocking a 4th slot.
+            dynamic_slot_5_equity_usdt: Equity threshold unlocking a 5th slot.
+            swing_early_breakeven_arm_ratio: Rally ratio arming zero-loss breakeven
+                shield on SWING positions before full trailing stop.
+            max_loss_notional_cap_ratio: Max hard stop-loss as fraction of new buy
+                notional (e.g. 0.08 caps loss at 8% on new entries).
+            enable_hot_coin_reinvestment: Scale slot size by recent symbol win rate.
+            hot_coin_boost_multiplier: Allocation multiplier for hot winning coins.
+            cold_coin_penalty_multiplier: Allocation multiplier after a STOP_LOSS.
             full_reset_before_epoch_ms: Optional UTC cutoff for one-time reset.
             btc_buy_lock_mode: BTC stabilization lock mode (AUTO/FORCE_LOCK/FORCE_OPEN).
             btc_lock_strict_mode: Require daily EMA10 >= EMA20 to unlock buys.
@@ -451,6 +480,15 @@ class RiskConfig:
             recovery_breakeven_arm_ratio=recovery_breakeven_arm_ratio,
             enable_rebound_lock_override=enable_rebound_lock_override,
             rebound_override_min_6h_gain_ratio=rebound_override_min_6h_gain_ratio,
+            enable_profit_compounding=enable_profit_compounding,
+            compounding_base_equity_usdt=compounding_base_equity_usdt,
+            dynamic_slot_4_equity_usdt=dynamic_slot_4_equity_usdt,
+            dynamic_slot_5_equity_usdt=dynamic_slot_5_equity_usdt,
+            swing_early_breakeven_arm_ratio=swing_early_breakeven_arm_ratio,
+            max_loss_notional_cap_ratio=max_loss_notional_cap_ratio,
+            enable_hot_coin_reinvestment=enable_hot_coin_reinvestment,
+            hot_coin_boost_multiplier=hot_coin_boost_multiplier,
+            cold_coin_penalty_multiplier=cold_coin_penalty_multiplier,
         )
 
 

@@ -4431,7 +4431,7 @@ def test_hard_stop_loss_2000_cop_liquidates_reconciled_and_protects_small_dips()
             )
             engine = PaperTradingEngine(
                 capital_config=CapitalConfig(
-                    initial_capital_cop=90_000.0, cop_per_usdt_rate=3_485.0
+                    initial_capital_cop=80_000.0, cop_per_usdt_rate=3_485.0
                 ),
                 exchange_config=ExchangeConfig(symbol="ETHUSDT", taker_fee_rate=0.001),
                 risk_config=active_cfg,
@@ -4967,7 +4967,7 @@ def test_pepe_max_loss_override_4000_cop_vs_default_2000_cop() -> None:
             )
             engine = PaperTradingEngine(
                 capital_config=CapitalConfig(
-                    initial_capital_cop=90_000.0, cop_per_usdt_rate=3_485.0
+                    initial_capital_cop=80_000.0, cop_per_usdt_rate=3_485.0
                 ),
                 exchange_config=ExchangeConfig(symbol="PEPEUSDT", taker_fee_rate=0.001),
                 risk_config=risk_cfg,
@@ -5078,7 +5078,7 @@ def test_adaptive_wide_stop_locked_at_entry_survives_scanner_changes() -> None:
             )
             engine = PaperTradingEngine(
                 capital_config=CapitalConfig(
-                    initial_capital_cop=90_000.0, cop_per_usdt_rate=3_485.0
+                    initial_capital_cop=80_000.0, cop_per_usdt_rate=3_485.0
                 ),
                 exchange_config=ExchangeConfig(symbol="WIFUSDT", taker_fee_rate=0.001),
                 risk_config=risk_cfg,
@@ -5175,5 +5175,258 @@ def test_three_slot_swing_cap_preserves_scalp_liquidity_and_balanced_rebound() -
             near_pos = engine.get_open_position("NEARUSDT")
             assert near_pos is not None
             assert near_pos.notional_usdt <= 11.0
+        finally:
+            ledger.close()
+
+
+def test_profit_compounding_scales_targets_and_unlocks_4_and_5_slots() -> None:
+    """Verify equity compounding scales targets and unlocks 4th/5th slots."""
+    from crypto_paper_trader.domain import SlotRole
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "compounding.db"
+        ledger = LedgerRepository(db_path=db_path)
+        try:
+            risk_cfg = RiskConfig.spot_dual_scalp_and_swing(
+                scalp_target_net_profit_usdt=0.030,
+                swing_target_net_profit_usdt=0.29,
+                max_concurrent_positions=3,
+                enable_profit_compounding=True,
+                compounding_base_equity_usdt=25.0,
+                dynamic_slot_4_equity_usdt=34.0,
+                dynamic_slot_5_equity_usdt=45.0,
+            )
+            engine_36 = PaperTradingEngine(
+                capital_config=CapitalConfig(
+                    initial_capital_cop=125_460.0, cop_per_usdt_rate=3_485.0
+                ),
+                exchange_config=ExchangeConfig(symbol="SOLUSDT", taker_fee_rate=0.001),
+                risk_config=risk_cfg,
+                ledger=ledger,
+            )
+            assert engine_36._active_max_concurrent_positions() == 4
+
+            engine_50 = PaperTradingEngine(
+                capital_config=CapitalConfig(
+                    initial_capital_cop=174_250.0, cop_per_usdt_rate=3_485.0
+                ),
+                exchange_config=ExchangeConfig(symbol="SOLUSDT", taker_fee_rate=0.001),
+                risk_config=risk_cfg,
+                ledger=ledger,
+            )
+            assert engine_50._active_max_concurrent_positions() == 5
+            engine_50.set_swing_candidate_symbols({"NEARUSDT"})
+            t0 = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
+            swing_sig = MarketSignal(
+                symbol="NEARUSDT",
+                evaluated_at=t0,
+                signal_type=SignalType.BUY,
+                reference_price=3.00,
+                stop_loss_price=2.95,
+                take_profit_price=3.10,
+                atr_value=0.02,
+                rsi_value=45.0,
+                fast_ema=3.00,
+                slow_ema=2.98,
+            )
+            assert engine_50.process_signal(swing_sig) is not None
+            near_pos = engine_50.get_open_position("NEARUSDT")
+            assert near_pos is not None
+            assert near_pos.slot_role == SlotRole.SWING
+            assert near_pos.target_net_profit_usdt == pytest.approx(0.58, abs=0.005)
+        finally:
+            ledger.close()
+
+
+def test_swing_early_breakeven_shield_protects_winner_from_turning_into_loss() -> None:
+    """Verify +1.2% SWING rally arms zero-loss breakeven shield before trailing."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "early_be_shield.db"
+        ledger = LedgerRepository(db_path=db_path)
+        try:
+            risk_cfg = RiskConfig.spot_dual_scalp_and_swing(
+                swing_trailing_arm_ratio=0.018,
+                swing_trailing_pullback_ratio=0.011,
+                swing_early_breakeven_arm_ratio=0.012,
+                max_loss_per_position_usdt=0.57,
+            )
+            engine = PaperTradingEngine(
+                capital_config=CapitalConfig(
+                    initial_capital_cop=80_000.0, cop_per_usdt_rate=3_485.0
+                ),
+                exchange_config=ExchangeConfig(symbol="UNIUSDT", taker_fee_rate=0.001),
+                risk_config=risk_cfg,
+                ledger=ledger,
+            )
+            engine.set_swing_candidate_symbols({"UNIUSDT"})
+            t0 = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
+            buy_sig = MarketSignal(
+                symbol="UNIUSDT",
+                evaluated_at=t0,
+                signal_type=SignalType.BUY,
+                reference_price=10.00,
+                stop_loss_price=9.80,
+                take_profit_price=10.30,
+                atr_value=0.05,
+                rsi_value=45.0,
+                fast_ema=10.00,
+                slow_ema=9.95,
+            )
+            assert engine.process_signal(buy_sig) is not None
+            assert (
+                engine.evaluate_protective_exits(
+                    current_price=10.13,
+                    timestamp=t0 + timedelta(minutes=15),
+                    symbol="UNIUSDT",
+                )
+                is None
+            )
+            shielded_pos = engine.get_open_position("UNIUSDT")
+            assert shielded_pos is not None
+            be_exec = engine.evaluate_protective_exits(
+                current_price=shielded_pos.stop_loss_price,
+                timestamp=t0 + timedelta(minutes=30),
+                symbol="UNIUSDT",
+            )
+            assert be_exec is not None
+            assert be_exec.reason == ExitReason.BREAKEVEN_RECOVERY.value
+            assert be_exec.realized_pnl_usdt >= 0.0
+        finally:
+            ledger.close()
+
+
+def test_proportional_8pct_max_loss_applies_only_to_new_buys_not_reconciled() -> None:
+    """Verify 8% notional stop cap applies to new buys and spares reconciled PEPE."""
+    from crypto_paper_trader.domain import Position, SlotRole
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "prop_cap.db"
+        ledger = LedgerRepository(db_path=db_path)
+        try:
+            t0 = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
+            rec_pepe = Position(
+                position_id="reconciled-pepeusdt",
+                symbol="PEPEUSDT",
+                opened_at=t0 - timedelta(days=3),
+                entry_price=0.00000416,
+                quantity=1_576_923.0,
+                notional_usdt=6.56,
+                entry_fee_usdt=0.00656,
+                stop_loss_price=0.00000420,
+                take_profit_price=0.00000420,
+                peak_price=0.00000416,
+                slot_role=SlotRole.SCALP,
+                target_net_profit_usdt=0.030,
+                trough_price=0.00000384,
+            )
+            ledger.save_open_position_for_symbol(rec_pepe)
+            risk_cfg = RiskConfig.spot_dual_scalp_and_swing(
+                max_loss_per_position_usdt=0.57,
+                max_loss_overrides_usdt=(("PEPEUSDT", 1.15),),
+                max_loss_notional_cap_ratio=0.08,
+                apply_max_loss_to_reconciled=True,
+            )
+            engine = PaperTradingEngine(
+                capital_config=CapitalConfig(
+                    initial_capital_cop=80_000.0, cop_per_usdt_rate=3_485.0
+                ),
+                exchange_config=ExchangeConfig(symbol="PEPEUSDT", taker_fee_rate=0.001),
+                risk_config=risk_cfg,
+                ledger=ledger,
+            )
+            assert (
+                engine.evaluate_protective_exits(
+                    current_price=0.00000384,
+                    timestamp=t0,
+                    symbol="PEPEUSDT",
+                )
+                is None
+            )
+
+            engine.set_swing_candidate_symbols({"SOLUSDT"})
+            doge_sig = MarketSignal(
+                symbol="DOGEUSDT",
+                evaluated_at=t0 + timedelta(minutes=5),
+                signal_type=SignalType.BUY,
+                reference_price=0.0500,
+                stop_loss_price=0.0490,
+                take_profit_price=0.0510,
+                atr_value=0.0005,
+                rsi_value=45.0,
+                fast_ema=0.0500,
+                slow_ema=0.0495,
+            )
+            assert engine.process_signal(doge_sig) is not None
+            doge_pos = engine.get_open_position("DOGEUSDT")
+            assert doge_pos is not None
+            expected_cap = round(doge_pos.notional_usdt * 0.08, 4)
+            assert expected_cap < 0.57
+            assert doge_pos.max_loss_usdt == pytest.approx(expected_cap)
+        finally:
+            ledger.close()
+
+
+def test_hot_coin_reinvestment_boosts_winners_and_penalizes_recent_stop_loss() -> None:
+    """Verify hot-coin reinvestment boosts streak winners and trims STOP_LOSS."""
+    from crypto_paper_trader.domain import OrderSide, TradeExecution
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "hot_coin.db"
+        ledger = LedgerRepository(db_path=db_path)
+        try:
+            t0 = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
+            for idx in range(2):
+                ledger.record_execution(
+                    TradeExecution(
+                        client_order_id=f"ltc-win-{idx}",
+                        position_id=f"pos-ltc-{idx}",
+                        symbol="LTCUSDT",
+                        side=OrderSide.SELL,
+                        executed_at=t0 + timedelta(hours=idx),
+                        execution_price=41.0,
+                        quantity=0.15,
+                        gross_notional_usdt=6.15,
+                        fee_usdt=0.006,
+                        realized_pnl_usdt=0.05,
+                        reason=ExitReason.TRAILING_STOP.value,
+                    )
+                )
+            ledger.record_execution(
+                TradeExecution(
+                    client_order_id="avax-sl-1",
+                    position_id="pos-avax-1",
+                    symbol="AVAXUSDT",
+                    side=OrderSide.SELL,
+                    executed_at=t0,
+                    execution_price=5.80,
+                    quantity=1.68,
+                    gross_notional_usdt=9.74,
+                    fee_usdt=0.01,
+                    realized_pnl_usdt=-0.57,
+                    reason=ExitReason.STOP_LOSS.value,
+                )
+            )
+            risk_cfg = RiskConfig.spot_dual_scalp_and_swing(
+                enable_hot_coin_reinvestment=True,
+                hot_coin_boost_multiplier=1.12,
+                cold_coin_penalty_multiplier=0.80,
+            )
+            engine = PaperTradingEngine(
+                capital_config=CapitalConfig(
+                    initial_capital_cop=80_000.0, cop_per_usdt_rate=3_485.0
+                ),
+                exchange_config=ExchangeConfig(symbol="SOLUSDT", taker_fee_rate=0.001),
+                risk_config=risk_cfg,
+                ledger=ledger,
+            )
+            assert engine._compute_symbol_reinvestment_multiplier(
+                "LTCUSDT"
+            ) == pytest.approx(1.12)
+            assert engine._compute_symbol_reinvestment_multiplier(
+                "AVAXUSDT"
+            ) == pytest.approx(0.80)
+            assert engine._compute_symbol_reinvestment_multiplier(
+                "XRPUSDT"
+            ) == pytest.approx(1.0)
         finally:
             ledger.close()

@@ -804,11 +804,51 @@ class PaperTradingEngine:
         )
 
     def _active_max_concurrent_positions(self) -> int:
-        """Return active slot limit respecting dynamic panic cash reserve cap."""
+        """Return active slot limit with equity-based slot expansion and panic cap."""
         base_limit = max(1, self._risk_config.max_concurrent_positions)
+        if self._risk_config.enable_profit_compounding:
+            total_equity = self._estimated_total_equity_usdt()
+            if total_equity >= self._risk_config.dynamic_slot_5_equity_usdt:
+                base_limit = max(base_limit, 5)
+            elif total_equity >= self._risk_config.dynamic_slot_4_equity_usdt:
+                base_limit = max(base_limit, 4)
         if self._effective_max_concurrent_positions is None:
             return base_limit
         return max(1, min(base_limit, self._effective_max_concurrent_positions))
+
+    def _compounding_factor(self) -> float:
+        """Return target scaling factor (>= 1.0) proportional to account equity."""
+        if (
+            not self._risk_config.enable_profit_compounding
+            or self._risk_config.compounding_base_equity_usdt <= 0.0
+        ):
+            return 1.0
+        total_equity = self._estimated_total_equity_usdt()
+        return round(
+            max(1.0, total_equity / self._risk_config.compounding_base_equity_usdt),
+            4,
+        )
+
+    def _compute_symbol_reinvestment_multiplier(self, symbol: str) -> float:
+        """Return slot allocation multiplier based on symbol recent closed trades."""
+        if not self._risk_config.enable_hot_coin_reinvestment:
+            return 1.0
+        upper_sym = symbol.upper()
+        sells = [
+            item
+            for item in self._ledger.fetch_all_executions()
+            if item.symbol.upper() == upper_sym and item.side == OrderSide.SELL
+        ]
+        recent = sells[-6:]
+        if not recent:
+            return 1.0
+        if recent[-1].reason == ExitReason.STOP_LOSS.value:
+            return self._risk_config.cold_coin_penalty_multiplier
+        if len(recent) >= 2:
+            wins = sum(1 for item in recent if item.realized_pnl_usdt > 0.0)
+            if (wins / len(recent)) >= 0.70:
+                return self._risk_config.hot_coin_boost_multiplier
+        return 1.0
 
     def _is_stale_for_breakeven_escape(
         self, pos: Position, timestamp: datetime
@@ -904,17 +944,24 @@ class PaperTradingEngine:
         """Return True when symbol has an active recovery rebound target."""
         return self.get_recovery_target_price(symbol) is not None
 
-    def _resolve_entry_max_loss_usdt(self, symbol: str) -> float:
+    def _resolve_entry_max_loss_usdt(
+        self, symbol: str, notional_usdt: float = 0.0
+    ) -> float:
         """Resolve the hard stop-loss USDT cap to lock onto a newly opened position."""
         upper_sym = symbol.upper()
         if upper_sym in self._max_loss_overrides_usdt:
-            return self._max_loss_overrides_usdt[upper_sym]
-        if (
+            cap = self._max_loss_overrides_usdt[upper_sym]
+        elif (
             self._risk_config.enable_adaptive_wide_stop_loss
             and upper_sym in self._adaptive_wide_stop_symbols
         ):
-            return self._risk_config.adaptive_wide_max_loss_usdt
-        return self._risk_config.max_loss_per_position_usdt
+            cap = self._risk_config.adaptive_wide_max_loss_usdt
+        else:
+            cap = self._risk_config.max_loss_per_position_usdt
+        cap_ratio = self._risk_config.max_loss_notional_cap_ratio
+        if cap > 0.0 and notional_usdt > 0.0 and cap_ratio > 0.0:
+            cap = round(min(cap, notional_usdt * cap_ratio), 4)
+        return cap
 
     def _compute_hard_stop_loss_price(self, pos: Position) -> float | None:
         """Compute emergency stop-loss price capping net loss per position."""
@@ -1241,6 +1288,15 @@ class PaperTradingEngine:
                     * (1.0 + self._risk_config.swing_trailing_arm_ratio),
                     10,
                 )
+                early_be_ratio = self._risk_config.swing_early_breakeven_arm_ratio
+                early_be_arm_price = (
+                    round(pos.entry_price * (1.0 + early_be_ratio), 10)
+                    if early_be_ratio > 0.0
+                    else None
+                )
+                if early_be_arm_price is not None and new_peak >= early_be_arm_price:
+                    early_be_floor = self._compute_breakeven_floor_price(pos)
+                    effective_floor = max(effective_floor, safety_floor, early_be_floor)
                 if (
                     self._risk_config.enable_swing_trailing_lock
                     and new_peak >= swing_arm_price
@@ -1301,6 +1357,19 @@ class PaperTradingEngine:
                         exit_price=current_price,
                         timestamp=timestamp,
                         reason=ExitReason.TRAILING_STOP.value,
+                        symbol=pos.symbol,
+                    )
+
+                if (
+                    early_be_arm_price is not None
+                    and new_peak >= early_be_arm_price
+                    and current_price <= effective_floor
+                    and current_price >= safety_floor
+                ):
+                    return self._close_active_position(
+                        exit_price=current_price,
+                        timestamp=timestamp,
+                        reason=ExitReason.BREAKEVEN_RECOVERY.value,
                         symbol=pos.symbol,
                     )
 
@@ -1874,6 +1943,17 @@ class PaperTradingEngine:
                 4,
             )
 
+        perf_mult = self._compute_symbol_reinvestment_multiplier(signal.symbol)
+        if perf_mult != 1.0:
+            min_viable = self._exchange_config.min_notional_usdt + 0.50
+            adjusted = round(proposed_notional_usdt * perf_mult, 4)
+            if perf_mult > 1.0:
+                proposed_notional_usdt = round(
+                    min(adjusted, self._available_cash_usdt * 0.96), 4
+                )
+            elif self._available_cash_usdt >= min_viable:
+                proposed_notional_usdt = round(max(adjusted, min_viable), 4)
+
         try:
             validate_entry_order_viability(
                 signal=signal,
@@ -1958,10 +2038,14 @@ class PaperTradingEngine:
                 stop_loss_price = round(signal.stop_loss_price + price_delta, 8)
                 take_profit_price = round(signal.take_profit_price + price_delta, 8)
 
-        target_net_profit_usdt = (
+        base_target_profit = (
             self._risk_config.swing_target_net_profit_usdt
             if assigned_role == SlotRole.SWING
             else self._risk_config.min_target_net_profit_usdt
+        )
+        target_net_profit_usdt = round(
+            base_target_profit * self._compounding_factor(),
+            4,
         )
         if self._risk_config.no_loss_spot_mode:
             stop_loss_price, take_profit_price = compute_no_loss_exit_levels(
@@ -1998,7 +2082,9 @@ class PaperTradingEngine:
         self._total_trades += 1
         self._executed_order_ids.add(client_order_id)
 
-        entry_max_loss = self._resolve_entry_max_loss_usdt(signal.symbol)
+        entry_max_loss = self._resolve_entry_max_loss_usdt(
+            signal.symbol, notional_usdt=proposed_notional_usdt
+        )
         new_pos = Position(
             position_id=position_id,
             symbol=signal.symbol,
