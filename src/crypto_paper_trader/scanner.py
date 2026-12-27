@@ -42,6 +42,7 @@ class AssetProjectionScore:
         profit_factor: Ratio of gross profit to gross loss.
         closed_trades: Count of completed round-trip trades.
         composite_score: Combined ranking score for future trading selection.
+        relative_strength_vs_btc_pct: Blended 6h/24h return spread vs BTCUSDT.
     """
 
     symbol: str
@@ -53,6 +54,21 @@ class AssetProjectionScore:
     profit_factor: float
     closed_trades: int
     composite_score: float
+    relative_strength_vs_btc_pct: float = 0.0
+
+
+def _compute_blended_return_pct(candles: Sequence[Candle]) -> float:
+    """Compute blended 60% 6h + 40% 24h percentage return over 15m candles."""
+    if len(candles) < 2:
+        return 0.0
+    last_close = candles[-1].close_price
+    idx_6h = max(0, len(candles) - 25)
+    idx_24h = max(0, len(candles) - 96)
+    base_6h = candles[idx_6h].close_price
+    base_24h = candles[idx_24h].close_price
+    ret_6h = ((last_close - base_6h) / max(base_6h, 1e-12)) * 100.0
+    ret_24h = ((last_close - base_24h) / max(base_24h, 1e-12)) * 100.0
+    return (0.60 * ret_6h) + (0.40 * ret_24h)
 
 
 async def fetch_universe_candles(
@@ -119,6 +135,15 @@ def evaluate_universe_projection(
         enable_dual_target_slots=False,
         swing_slot_count=0,
     )
+    btc_candles = next(
+        (c for sym, c in candles_by_symbol.items() if sym.upper() == "BTCUSDT"),
+        None,
+    )
+    btc_blended_ret = (
+        _compute_blended_return_pct(btc_candles)
+        if btc_candles is not None
+        else None
+    )
     for symbol, candles in candles_by_symbol.items():
         symbol_config = replace(
             config,
@@ -170,6 +195,12 @@ def evaluate_universe_projection(
             min_win_probability_pct=config.risk.time_machine_min_win_prob_pct,
         )
         tm_bonus = round((tm_report.win_probability_pct - 50.0) * 0.15, 3)
+        rs_vs_btc = (
+            round(_compute_blended_return_pct(candles) - btc_blended_ret, 3)
+            if btc_blended_ret is not None and symbol.upper() != "BTCUSDT"
+            else 0.0
+        )
+        rs_bonus = round(max(-10.0, min(14.0, rs_vs_btc * 3.0)), 3)
         composite = round(
             (report.net_return_pct * 2.5)
             + (capped_pf * 12.0)
@@ -178,6 +209,7 @@ def evaluate_universe_projection(
             + tm_bonus
             + momentum_bonus
             + trend_alignment_bonus
+            + rs_bonus
             - downtrend_penalty
             - overbought_penalty,
             3,
@@ -194,6 +226,7 @@ def evaluate_universe_projection(
                 profit_factor=report.profit_factor,
                 closed_trades=report.total_closed_trades,
                 composite_score=composite,
+                relative_strength_vs_btc_pct=rs_vs_btc,
             )
         )
 
@@ -252,9 +285,17 @@ def select_swing_candidate_symbols(
     ]
     if not eligible:
         return set()
+    non_laggards = [
+        item for item in eligible if item.relative_strength_vs_btc_pct >= -2.0
+    ]
+    candidate_pool = non_laggards or eligible
     ordered = sorted(
-        eligible,
-        key=lambda item: item.composite_score + (item.atr_volatility_pct * 20.0),
+        candidate_pool,
+        key=lambda item: (
+            item.composite_score
+            + (item.atr_volatility_pct * 20.0)
+            + max(0.0, item.relative_strength_vs_btc_pct * 4.0)
+        ),
         reverse=True,
     )
     positive_top = {

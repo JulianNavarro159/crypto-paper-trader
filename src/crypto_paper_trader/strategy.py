@@ -109,6 +109,37 @@ def compute_atr(
     return true_range.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
 
 
+def compute_rolling_vwap(
+    high_series: pd.Series,
+    low_series: pd.Series,
+    close_series: pd.Series,
+    volume_series: pd.Series,
+    window: int = 96,
+) -> pd.Series:
+    """Compute rolling Volume-Weighted Average Price over a lookback window.
+
+    Args:
+        high_series: Series of high prices.
+        low_series: Series of low prices.
+        close_series: Series of close prices.
+        volume_series: Series of traded base asset volumes.
+        window: Rolling lookback window in candles (96 = 24h on 15m).
+
+    Returns:
+        Series of rolling VWAP values aligned to input index.
+    """
+    typical_price = (high_series + low_series + close_series) / 3.0
+    pv_sum = (typical_price * volume_series).rolling(
+        window=window, min_periods=1
+    ).sum()
+    vol_sum = (
+        volume_series.rolling(window=window, min_periods=1)
+        .sum()
+        .replace(0.0, np.nan)
+    )
+    return (pv_sum / vol_sum).fillna(typical_price)
+
+
 def enrich_with_indicators(frame: pd.DataFrame, config: StrategyConfig) -> pd.DataFrame:
     """Enrich an OHLCV DataFrame with multi-regime technical indicators and signals.
 
@@ -142,6 +173,13 @@ def enrich_with_indicators(frame: pd.DataFrame, config: StrategyConfig) -> pd.Da
     enriched["bb_upper"] = bb_upper
     enriched["vol_sma"] = (
         enriched["volume"].rolling(window=config.bollinger_period, min_periods=1).mean()
+    )
+    enriched["vwap"] = compute_rolling_vwap(
+        enriched["high_price"],
+        enriched["low_price"],
+        enriched["close_price"],
+        enriched["volume"],
+        window=config.vwap_window,
     )
 
     prev_rsi = enriched["rsi"].shift(1)
@@ -267,6 +305,41 @@ def enrich_with_indicators(frame: pd.DataFrame, config: StrategyConfig) -> pd.Da
         )
     )
 
+    vwap_reclaim = (
+        (enriched["close_price"].shift(1) <= enriched["vwap"].shift(1) * 1.001)
+        & (enriched["close_price"] > enriched["vwap"])
+        & (enriched["close_price"] > enriched["open_price"])
+        & (enriched["volume"] >= (enriched["vol_sma"] * 1.15))
+        & (enriched["rsi"] >= 38.0)
+        & (enriched["rsi"] <= 54.0)
+        & (enriched["fast_ema"] >= (enriched["slow_ema"] * 0.997))
+        if config.enable_vwap_signals
+        else pd.Series(False, index=enriched.index)
+    )
+
+    prior_low_window = (
+        enriched["low_price"].shift(2).rolling(window=12, min_periods=5).min()
+    )
+    prior_rsi_window = (
+        enriched["rsi"].shift(2).rolling(window=12, min_periods=5).min()
+    )
+    recent_low = pd.concat(
+        [enriched["low_price"], enriched["low_price"].shift(1)], axis=1
+    ).min(axis=1)
+    recent_rsi_low = pd.concat(
+        [enriched["rsi"], enriched["rsi"].shift(1)], axis=1
+    ).min(axis=1)
+    bullish_rsi_divergence = (
+        (recent_low <= (prior_low_window * 1.002))
+        & (prior_rsi_window <= 38.0)
+        & (recent_rsi_low >= (prior_rsi_window + 3.0))
+        & (enriched["rsi"] <= 50.0)
+        & (enriched["close_price"] > enriched["open_price"])
+        & (enriched["close_price"] > enriched["high_price"].shift(1))
+        if config.enable_bullish_rsi_divergence
+        else pd.Series(False, index=enriched.index)
+    )
+
     raw_buy_mask = (
         climax_dip_rebound
         | uptrend_pullback
@@ -275,7 +348,14 @@ def enrich_with_indicators(frame: pd.DataFrame, config: StrategyConfig) -> pd.Da
         | ema_recovery
         | bollinger_support_bounce
         | opening_range_breakout
+        | vwap_reclaim
+        | bullish_rsi_divergence
     )
+    if config.enable_vwap_signals and config.max_vwap_extension_ratio > 0.0:
+        not_overextended_vwap = enriched["close_price"] <= (
+            enriched["vwap"] * (1.0 + config.max_vwap_extension_ratio)
+        )
+        raw_buy_mask = raw_buy_mask & not_overextended_vwap
     buy_mask = raw_buy_mask & (~sell_mask)
 
     signals = np.where(

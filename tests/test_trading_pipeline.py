@@ -5430,3 +5430,158 @@ def test_hot_coin_reinvestment_boosts_winners_and_penalizes_recent_stop_loss() -
             ) == pytest.approx(1.0)
         finally:
             ledger.close()
+
+
+def test_vwap_reclaim_triggers_buy_and_blocks_overextended_entries() -> None:
+    """Verify VWAP reclaim generates BUY and blocks entries >1.8% above VWAP."""
+    from crypto_paper_trader.strategy import evaluate_market_signal
+
+    t0 = datetime(2026, 12, 27, 0, 0, tzinfo=timezone.utc)
+    candles: list[Candle] = []
+    for idx in range(58):
+        open_t = t0 + timedelta(minutes=15 * idx)
+        close_t = open_t + timedelta(minutes=15)
+        if idx < 30:
+            price = 99.75
+        elif idx < 46:
+            price = 99.75 - (0.04 * (idx - 29))
+        else:
+            price = 99.35 + (0.20 if idx % 2 == 1 else -0.20)
+        candles.append(
+            Candle(
+                symbol="SOLUSDT",
+                open_time=open_t,
+                close_time=close_t,
+                open_price=price * 0.999,
+                high_price=price * 1.004,
+                low_price=price * 0.996,
+                close_price=price,
+                volume=1000.0,
+                is_closed=True,
+            )
+        )
+
+    pre_reclaim = candles[-1]
+    reclaim_candle = Candle(
+        symbol="SOLUSDT",
+        open_time=pre_reclaim.close_time,
+        close_time=pre_reclaim.close_time + timedelta(minutes=15),
+        open_price=pre_reclaim.close_price,
+        high_price=99.68,
+        low_price=pre_reclaim.close_price * 0.999,
+        close_price=99.62,
+        volume=1500.0,
+        is_closed=True,
+    )
+    sig_ok = evaluate_market_signal(
+        candles + [reclaim_candle], symbol="SOLUSDT", config=StrategyConfig()
+    )
+    assert sig_ok.signal_type == SignalType.BUY
+
+    overextended_candle = Candle(
+        symbol="SOLUSDT",
+        open_time=pre_reclaim.close_time,
+        close_time=pre_reclaim.close_time + timedelta(minutes=15),
+        open_price=pre_reclaim.close_price * 1.01,
+        high_price=pre_reclaim.close_price * 1.03,
+        low_price=pre_reclaim.close_price * 1.005,
+        close_price=pre_reclaim.close_price * 1.028,
+        volume=1500.0,
+        is_closed=True,
+    )
+    sig_blocked = evaluate_market_signal(
+        candles + [overextended_candle], symbol="SOLUSDT", config=StrategyConfig()
+    )
+    assert sig_blocked.signal_type != SignalType.BUY
+
+
+def test_bullish_rsi_divergence_triggers_early_reversal_buy() -> None:
+    """Verify bullish RSI divergence triggers BUY on lower price + higher RSI low."""
+    from crypto_paper_trader.strategy import evaluate_market_signal
+
+    t0 = datetime(2026, 12, 27, 0, 0, tzinfo=timezone.utc)
+    closes = (
+        [100.0] * 35
+        + [99.2, 98.4, 97.6, 96.8, 96.0, 95.4, 95.0, 95.8, 96.5, 97.0]
+        + [96.6, 96.1, 95.6, 95.2, 94.9, 95.7]
+    )
+    candles: list[Candle] = []
+    for idx, close_p in enumerate(closes):
+        open_t = t0 + timedelta(minutes=15 * idx)
+        close_t = open_t + timedelta(minutes=15)
+        is_last = idx == len(closes) - 1
+        prev_close = closes[idx - 1] if idx > 0 else close_p
+        open_p = prev_close if not is_last else 95.0
+        high_p = max(open_p, close_p) * (1.002 if not is_last else 1.001)
+        low_p = min(open_p, close_p) * (0.999 if idx != 49 else 0.997)
+        candles.append(
+            Candle(
+                symbol="LINKUSDT",
+                open_time=open_t,
+                close_time=close_t,
+                open_price=open_p,
+                high_price=high_p,
+                low_price=low_p,
+                close_price=close_p,
+                volume=1000.0,
+                is_closed=True,
+            )
+        )
+    sig = evaluate_market_signal(candles, symbol="LINKUSDT", config=StrategyConfig())
+    assert sig.signal_type == SignalType.BUY
+
+
+def test_relative_strength_vs_btc_boosts_leaders_and_penalizes_laggards() -> None:
+    """Verify RS vs BTC boosts outperforming coins and filters laggards."""
+    from crypto_paper_trader.scanner import (
+        evaluate_universe_projection,
+        select_swing_candidate_symbols,
+    )
+
+    t0 = datetime(2026, 12, 27, 0, 0, tzinfo=timezone.utc)
+
+    def make_series(sym: str, base: float, step_pct: float) -> list[Candle]:
+        items: list[Candle] = []
+        price = base
+        for idx in range(96):
+            open_t = t0 + timedelta(minutes=15 * idx)
+            close_t = open_t + timedelta(minutes=15)
+            osc = 0.002 if idx % 4 == 0 else -0.001
+            next_p = price * (1.0 + step_pct + osc)
+            items.append(
+                Candle(
+                    symbol=sym,
+                    open_time=open_t,
+                    close_time=close_t,
+                    open_price=price,
+                    high_price=max(price, next_p) * 1.002,
+                    low_price=min(price, next_p) * 0.998,
+                    close_price=next_p,
+                    volume=1000.0,
+                    is_closed=True,
+                )
+            )
+            price = next_p
+        return items
+
+    candles_by_symbol = {
+        "BTCUSDT": make_series("BTCUSDT", 47_000.0, -0.0002),
+        "SOLUSDT": make_series("SOLUSDT", 60.0, 0.0006),
+        "AVAXUSDT": make_series("AVAXUSDT", 6.0, -0.0008),
+    }
+    cfg = TradingSystemConfig(
+        risk=RiskConfig.spot_dual_scalp_and_swing(),
+    )
+    rankings = evaluate_universe_projection(candles_by_symbol, cfg)
+    by_sym = {item.symbol: item for item in rankings}
+    assert by_sym["SOLUSDT"].relative_strength_vs_btc_pct > 2.0
+    assert by_sym["AVAXUSDT"].relative_strength_vs_btc_pct < -2.0
+    assert by_sym["SOLUSDT"].composite_score > by_sym["AVAXUSDT"].composite_score
+
+    swing_picks = select_swing_candidate_symbols(
+        rankings=rankings,
+        blocked_symbols=set(),
+        max_symbols=1,
+        excluded_symbols=("BTCUSDT",),
+    )
+    assert swing_picks == {"SOLUSDT"}

@@ -201,7 +201,8 @@ def log_universe_ranking(rankings: Sequence[AssetProjectionScore]) -> None:
     for rank_idx, item in enumerate(rankings, start=1):
         logger.info(
             "UNIVERSE RANK #%d | symbol=%s category=%s score=%.2f "
-            "return=%+.2f%% win_rate=%.1f%% pf=%.2f atr_pct=%.2f%% trades=%d",
+            "return=%+.2f%% win_rate=%.1f%% pf=%.2f atr_pct=%.2f%% "
+            "rs_btc=%+.2f%% trades=%d",
             rank_idx,
             item.symbol,
             item.category,
@@ -210,6 +211,7 @@ def log_universe_ranking(rankings: Sequence[AssetProjectionScore]) -> None:
             item.win_rate_pct,
             item.profit_factor,
             item.atr_volatility_pct,
+            item.relative_strength_vs_btc_pct,
             item.closed_trades,
         )
     if rankings:

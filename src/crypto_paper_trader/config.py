@@ -125,6 +125,10 @@ class StrategyConfig:
     atr_take_profit_multiplier: float = 1.3
     enable_decoupled_momentum: bool = True
     decoupled_rsi_min: float = 58.0
+    vwap_window: int = 96
+    enable_vwap_signals: bool = True
+    max_vwap_extension_ratio: float = 0.018
+    enable_bullish_rsi_divergence: bool = True
 
 
 @dataclass(frozen=True)
