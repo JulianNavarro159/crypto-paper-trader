@@ -1,0 +1,15 @@
+name: Render Keep Alive Monitor
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping-health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping Render health endpoint
+        run: |
+          curl -fsS --retry 2 --retry-delay 5 --max-time 60 https://crypto-paper-trader-vdxv.onrender.com/health
