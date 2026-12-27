@@ -556,10 +556,7 @@ async def run_application(args: argparse.Namespace) -> None:
             adaptive_wide_max_loss_usdt=1.15,
             apply_max_loss_to_reconciled=True,
             stop_loss_cooldown_seconds=7200.0,
-            recovery_target_prices=(
-                ("ETHUSDT", 1691.49),
-                ("DOGEUSDT", 0.059300),
-            ),
+            recovery_target_prices=(),
             recovery_breakeven_arm_ratio=0.030,
             enable_rebound_lock_override=True,
             rebound_override_min_6h_gain_ratio=0.006,
