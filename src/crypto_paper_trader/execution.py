@@ -3,8 +3,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import sqlite3
+from collections import deque
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -648,6 +649,14 @@ class PaperTradingEngine:
             if cap >= 0.0
         }
         self._adaptive_wide_stop_symbols: set[str] = set()
+        self._recent_sells_by_symbol: dict[str, deque[tuple[str, float]]] = {}
+        for past_exec in past_execs:
+            if past_exec.side == OrderSide.SELL:
+                self._recent_sells_by_symbol.setdefault(
+                    past_exec.symbol.upper(), deque(maxlen=6)
+                ).append((past_exec.reason, past_exec.realized_pnl_usdt))
+        self._last_snapshot_recorded_at: datetime | None = None
+        self._last_snapshot_trade_count: int = -1
         loaded_positions = self._ledger.fetch_all_open_positions()
         self._open_positions: dict[str, Position] = {
             pos.symbol.upper(): pos for pos in loaded_positions
@@ -833,19 +842,13 @@ class PaperTradingEngine:
         """Return slot allocation multiplier based on symbol recent closed trades."""
         if not self._risk_config.enable_hot_coin_reinvestment:
             return 1.0
-        upper_sym = symbol.upper()
-        sells = [
-            item
-            for item in self._ledger.fetch_all_executions()
-            if item.symbol.upper() == upper_sym and item.side == OrderSide.SELL
-        ]
-        recent = sells[-6:]
+        recent = self._recent_sells_by_symbol.get(symbol.upper())
         if not recent:
             return 1.0
-        if recent[-1].reason == ExitReason.STOP_LOSS.value:
+        if recent[-1][0] == ExitReason.STOP_LOSS.value:
             return self._risk_config.cold_coin_penalty_multiplier
         if len(recent) >= 2:
-            wins = sum(1 for item in recent if item.realized_pnl_usdt > 0.0)
+            wins = sum(1 for _, pnl in recent if pnl > 0.0)
             if (wins / len(recent)) >= 0.70:
                 return self._risk_config.hot_coin_boost_multiplier
         return 1.0
@@ -2292,160 +2295,6 @@ class PaperTradingEngine:
         )
         return execution
 
-    def execute_controlled_partial_unlock(
-        self,
-        symbol: str,
-        fraction: float = 0.50,
-        current_price: float | None = None,
-        timestamp: datetime | None = None,
-    ) -> TradeExecution | None:
-        """Sell a controlled fraction of an open holding to unlock active cash.
-
-        Args:
-            symbol: Held trading pair symbol such as BTCUSDT.
-            fraction: Fraction of held quantity to liquidate cleanly in Spot.
-            current_price: Reference valuation price when running offline or paper.
-            timestamp: UTC timestamp for ledger accounting.
-
-        Returns:
-            TradeExecution for the partial liquidation if performed, else None.
-        """
-        pos = self._open_positions.get(symbol.upper())
-        if pos is None or not 0.0 < fraction < 1.0:
-            return None
-
-        client_order_id = f"unlock-{pos.symbol.lower()}-half-50pct"
-        if client_order_id in self._executed_order_ids:
-            return None
-
-        if self._live_client is not None:
-            step_size = self._live_client.fetch_symbol_step_size(pos.symbol)
-            sell_qty = float(quantize_step_size(pos.quantity * fraction, step_size))
-            remaining_qty = float(
-                quantize_step_size(pos.quantity - sell_qty, step_size)
-            )
-        else:
-            sell_qty = round(pos.quantity * fraction, 8)
-            remaining_qty = round(pos.quantity - sell_qty, 8)
-
-        if sell_qty <= 0.0 or (remaining_qty * pos.entry_price) < 4.5:
-            return None
-
-        exec_time = (
-            timestamp if timestamp is not None else datetime.now(tz=timezone.utc)
-        )
-        actual_price = current_price if current_price is not None else pos.entry_price
-        gross_proceeds = round(sell_qty * actual_price, 6)
-
-        if self._live_client is not None:
-            if self._live_client.is_cooldown_active():
-                return None
-            try:
-                live_res = self._live_client.place_market_sell_by_quantity(
-                    symbol=pos.symbol,
-                    quantity=sell_qty,
-                    client_order_id=client_order_id,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Controlled partial unlock on %s deferred (%s).",
-                    pos.symbol,
-                    exc,
-                )
-                return None
-            live_qty = float(live_res.get("executedQty", 0.0))
-            live_quote = float(live_res.get("cummulativeQuoteQty", 0.0))
-            if live_qty > 0.0 and live_quote > 0.0:
-                sell_qty = live_qty
-                gross_proceeds = round(live_quote, 6)
-                actual_price = live_quote / live_qty
-                step_size = self._live_client.fetch_symbol_step_size(pos.symbol)
-                remaining_qty = float(
-                    quantize_step_size(max(0.0, pos.quantity - sell_qty), step_size)
-                )
-
-        exit_fee = round(gross_proceeds * self._exchange_config.taker_fee_rate, 6)
-        net_proceeds = gross_proceeds - exit_fee
-        sold_fraction = sell_qty / max(pos.quantity, 1e-12)
-        closed_notional = round(pos.notional_usdt * sold_fraction, 6)
-        realized_pnl = round(net_proceeds - closed_notional, 6)
-
-        self._available_cash_usdt = round(
-            self._available_cash_usdt + net_proceeds, 6
-        )
-        if self._live_client is not None:
-            self._live_client._balance_cache.pop("USDT", None)
-            try:
-                refreshed_usdt = self._live_client.fetch_available_usdt_balance()
-                if refreshed_usdt >= 0.0:
-                    self._available_cash_usdt = round(refreshed_usdt, 6)
-            except Exception:
-                self._live_client.update_known_usdt_balance(self._available_cash_usdt)
-
-        self._realized_pnl_usdt = round(self._realized_pnl_usdt + realized_pnl, 6)
-        self._total_fees_paid_usdt = round(self._total_fees_paid_usdt + exit_fee, 6)
-        self._total_trades += 1
-        self._executed_order_ids.add(client_order_id)
-
-        remaining_notional = round(remaining_qty * pos.entry_price, 6)
-        if self._risk_config.no_loss_spot_mode:
-            new_sl, new_tp = compute_no_loss_exit_levels(
-                entry_price=pos.entry_price,
-                quantity=remaining_qty,
-                notional_usdt=remaining_notional,
-                taker_fee_rate=self._exchange_config.taker_fee_rate,
-                min_target_net_profit_usdt=self._risk_config.min_target_net_profit_usdt,
-                include_live_spread_cushion=self._live_client is not None,
-            )
-        else:
-            new_sl = pos.stop_loss_price
-            new_tp = pos.take_profit_price
-
-        updated_pos = replace(
-            pos,
-            quantity=remaining_qty,
-            notional_usdt=remaining_notional,
-            stop_loss_price=new_sl,
-            take_profit_price=new_tp,
-        )
-        self._persist_position_update(updated_pos)
-
-        execution = TradeExecution(
-            client_order_id=client_order_id,
-            position_id=pos.position_id,
-            symbol=pos.symbol,
-            side=OrderSide.SELL,
-            executed_at=exec_time,
-            execution_price=actual_price,
-            quantity=sell_qty,
-            gross_notional_usdt=gross_proceeds,
-            fee_usdt=exit_fee,
-            realized_pnl_usdt=realized_pnl,
-            reason="PARTIAL_UNLOCK",
-        )
-        self._ledger.record_execution(execution)
-        mode_tag = "LIVE" if self._live_client is not None else "PAPER"
-        logger.info(
-            "Executed %s PARTIAL UNLOCK | symbol=%s sold_qty=%s price=%s "
-            "remaining_qty=%s freed_cash=%.4f USDT",
-            mode_tag,
-            pos.symbol,
-            format_quantity(sell_qty),
-            format_price(actual_price),
-            format_quantity(remaining_qty),
-            self._available_cash_usdt,
-        )
-        self._notifier.send_alert(
-            format_execution_alert(
-                execution=execution,
-                available_cash_usdt=self._available_cash_usdt,
-                cop_per_usdt_rate=self._capital_config.cop_per_usdt_rate,
-                is_live_order=self._live_client is not None,
-            ),
-            is_critical=True,
-        )
-        return execution
-
     def _close_active_position(
         self,
         exit_price: float,
@@ -2564,6 +2413,9 @@ class PaperTradingEngine:
         )
         self._ledger.record_execution(execution)
         upper_sym = position.symbol.upper()
+        self._recent_sells_by_symbol.setdefault(
+            upper_sym, deque(maxlen=6)
+        ).append((reason, realized_pnl_usdt))
         if reason == ExitReason.STOP_LOSS.value:
             self._recovery_target_prices.setdefault(upper_sym, position.entry_price)
             self._completed_recovery_symbols.discard(upper_sym)
@@ -2659,5 +2511,14 @@ class PaperTradingEngine:
             total_fees_paid_usdt=round(self._total_fees_paid_usdt, 4),
             total_trades=self._total_trades,
         )
-        self._ledger.record_snapshot(snapshot)
+        should_persist = (
+            self._last_snapshot_recorded_at is None
+            or self._total_trades != self._last_snapshot_trade_count
+            or abs((timestamp - self._last_snapshot_recorded_at).total_seconds())
+            >= 60.0
+        )
+        if should_persist:
+            self._ledger.record_snapshot(snapshot)
+            self._last_snapshot_recorded_at = timestamp
+            self._last_snapshot_trade_count = self._total_trades
         return snapshot

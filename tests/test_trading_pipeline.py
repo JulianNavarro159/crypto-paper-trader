@@ -40,7 +40,6 @@ from crypto_paper_trader.notifications import (
     format_execution_alert,
     format_heartbeat_alert,
     format_recovery_alert,
-    format_rotation_alert,
     format_startup_alert,
     translate_exit_reason,
 )
@@ -711,14 +710,6 @@ def test_friendly_spanish_balance_summary_and_rotation_alerts() -> None:
     )
     assert "RESUMEN DE TU CUENTA EN BINANCE" in summary
     assert "BALANCE TOTAL: 53.10 USDT" in summary
-
-    rotation = format_rotation_alert(
-        old_symbol="SOLUSDT",
-        new_symbol="PEPEUSDT",
-        interval="1h",
-    )
-    assert "CAMBIO AUTOMATICO DE MONEDA VIGILADA" in rotation
-    assert "PEPE" in rotation
 
     reason = translate_exit_reason("TAKE_PROFIT")
     assert "Meta de ganancia" in reason
@@ -2321,46 +2312,6 @@ def test_partial_unlock_and_tranche_allocation_preserves_liquidity() -> None:
             )
             ledger.save_open_position_for_symbol(btc_pos)
 
-            config = TradingSystemConfig(
-                capital=CapitalConfig(
-                    initial_capital_cop=102_270.0,
-                    cop_per_usdt_rate=3_194.0,
-                ),
-                exchange=ExchangeConfig(symbol="BTCUSDT"),
-                risk=RiskConfig.spot_no_loss_trailing_runner(
-                    btc_unlock_mode="PARTIAL_50"
-                ),
-                ledger_db_path=db_path,
-            )
-            engine = PaperTradingEngine(
-                capital_config=config.capital,
-                exchange_config=config.exchange,
-                risk_config=config.risk,
-                ledger=ledger,
-            )
-            unlock_exec = engine.execute_controlled_partial_unlock(
-                symbol="BTCUSDT",
-                fraction=0.50,
-                current_price=64_250.00,
-                timestamp=datetime(2026, 11, 17, 16, 15, tzinfo=timezone.utc),
-            )
-            assert unlock_exec is not None
-            assert unlock_exec.reason == "PARTIAL_UNLOCK"
-            assert unlock_exec.quantity == pytest.approx(0.000190, abs=1e-8)
-            assert engine.available_cash_usdt >= 16.0
-
-            duplicate_unlock = engine.execute_controlled_partial_unlock(
-                symbol="BTCUSDT",
-                fraction=0.50,
-                current_price=64_250.00,
-            )
-            assert duplicate_unlock is None
-
-            remaining_btc = engine.get_open_position("BTCUSDT")
-            assert remaining_btc is not None
-            assert remaining_btc.quantity == pytest.approx(0.000190, abs=1e-8)
-            assert remaining_btc.stop_loss_price > 73_852.00
-
             client = BinanceSpotAuthenticatedClient(
                 config=ExchangeConfig(),
                 api_key="k",
@@ -3032,7 +2983,6 @@ def test_force_modes_risk_classification_and_spanish_alerts() -> None:
         MarketRiskLevel,
         classify_market_risk,
     )
-    from crypto_paper_trader.notifications import format_market_intelligence_alert
 
     assert classify_market_risk(12, 0.0) == MarketRiskLevel.PANIC
     assert classify_market_risk(30, 50.0) == MarketRiskLevel.CAUTION
@@ -3073,12 +3023,6 @@ def test_force_modes_risk_classification_and_spanish_alerts() -> None:
         )
         rep_lock = await svc_lock.refresh(force=True)
         assert rep_lock.btc_lock_state == BtcLockState.LOCKED
-
-        alert_text = format_market_intelligence_alert(rep_lock)
-        assert "INVESTIGACION DEL MERCADO CRIPTO" in alert_text
-        assert "BLOQUEADO" in alert_text
-        assert "PANICO EXTREMO" in alert_text
-        assert "12/100" in alert_text
 
     asyncio.run(_run_overrides())
 
@@ -3541,7 +3485,6 @@ def test_universal_3d_stabilization_lock_across_all_symbols_and_orchestrator() -
         evaluate_btc_stabilization,
         evaluate_symbol_stabilization,
     )
-    from crypto_paper_trader.notifications import format_market_intelligence_alert
 
     base_closes = [72_000.0 - (idx * 550.0) for idx in range(18)]
     base_lows = [p - 400.0 for p in base_closes]
@@ -3628,10 +3571,6 @@ def test_universal_3d_stabilization_lock_across_all_symbols_and_orchestrator() -
         assert rep2.btc_lock_state == BtcLockState.LOCKED
         assert rep2.unlocked_symbols == ("SOLUSDT", "WIFUSDT")
         assert rep2.locked_symbols == ("BTCUSDT", "ETHUSDT")
-
-        alert_txt = format_market_intelligence_alert(rep2)
-        assert "Candado 3 dias sin caidas (todas las monedas): 2/4" in alert_txt
-        assert "SOL, WIF" in alert_txt
 
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = Path(temp_dir) / "universal_lock.db"
@@ -5585,3 +5524,74 @@ def test_relative_strength_vs_btc_boosts_leaders_and_penalizes_laggards() -> Non
         excluded_symbols=("BTCUSDT",),
     )
     assert swing_picks == {"SOLUSDT"}
+
+
+def test_snapshot_throttling_and_in_memory_hot_coin_cache() -> None:
+    """Verify 60s SQLite snapshot throttling and in-memory hot-coin sell cache."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "perf_opt.db"
+        ledger = LedgerRepository(db_path=db_path)
+        try:
+            risk_cfg = RiskConfig.spot_dual_scalp_and_swing(
+                enable_hot_coin_reinvestment=True,
+                hot_coin_boost_multiplier=1.12,
+            )
+            engine = PaperTradingEngine(
+                capital_config=CapitalConfig(
+                    initial_capital_cop=90_000.0, cop_per_usdt_rate=3_485.0
+                ),
+                exchange_config=ExchangeConfig(symbol="SOLUSDT", taker_fee_rate=0.001),
+                risk_config=risk_cfg,
+                ledger=ledger,
+            )
+            t0 = datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc)
+            engine.capture_portfolio_snapshot(60.0, t0, symbol="SOLUSDT")
+            engine.capture_portfolio_snapshot(
+                60.1, t0 + timedelta(seconds=15), symbol="SOLUSDT"
+            )
+            engine.capture_portfolio_snapshot(
+                60.2, t0 + timedelta(seconds=45), symbol="SOLUSDT"
+            )
+            conn = ledger._get_connection()
+            count_within_60s = conn.execute(
+                "SELECT COUNT(*) FROM portfolio_snapshots"
+            ).fetchone()[0]
+            assert count_within_60s == 1
+
+            engine.capture_portfolio_snapshot(
+                60.3, t0 + timedelta(seconds=65), symbol="SOLUSDT"
+            )
+            count_after_60s = conn.execute(
+                "SELECT COUNT(*) FROM portfolio_snapshots"
+            ).fetchone()[0]
+            assert count_after_60s == 2
+
+            engine.set_swing_candidate_symbols({"NEARUSDT"})
+            for idx in range(2):
+                buy_t = t0 + timedelta(hours=idx + 1)
+                sig = MarketSignal(
+                    symbol="SOLUSDT",
+                    evaluated_at=buy_t,
+                    signal_type=SignalType.BUY,
+                    reference_price=60.0,
+                    stop_loss_price=59.0,
+                    take_profit_price=61.0,
+                    atr_value=0.3,
+                    rsi_value=45.0,
+                    fast_ema=60.1,
+                    slow_ema=59.9,
+                )
+                assert engine.process_signal(sig) is not None
+                assert (
+                    engine.evaluate_protective_exits(
+                        current_price=60.5,
+                        timestamp=buy_t + timedelta(minutes=15),
+                        symbol="SOLUSDT",
+                    )
+                    is not None
+                )
+            assert engine._compute_symbol_reinvestment_multiplier(
+                "SOLUSDT"
+            ) == pytest.approx(1.12)
+        finally:
+            ledger.close()

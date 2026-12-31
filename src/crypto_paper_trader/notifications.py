@@ -5,15 +5,12 @@ import os
 import time
 from collections import deque
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Protocol, Sequence
+from typing import Protocol, Sequence
 
 import httpx
 
 from crypto_paper_trader.domain import OrderSide, SlotRole, TradeExecution
 from crypto_paper_trader.formatting import format_price, format_quantity
-
-if TYPE_CHECKING:
-    from crypto_paper_trader.market_intelligence import MarketIntelligenceReport
 
 logger = logging.getLogger(__name__)
 
@@ -186,52 +183,6 @@ class NtfyNotificationService:
         return delivered_count
 
 
-class DiscordNotificationService:
-    """Discord Webhook client for free mobile and desktop trade notifications.
-
-    Args:
-        webhook_url: Full Discord channel webhook URL.
-        timeout_seconds: HTTP request timeout in seconds.
-    """
-
-    def __init__(
-        self,
-        webhook_url: str,
-        timeout_seconds: float = 8.0,
-    ) -> None:
-        self._webhook_url = webhook_url.strip()
-        self._timeout_seconds = timeout_seconds
-
-    def send_alert(self, message: str, *, is_critical: bool = False) -> bool:
-        """Send a trading alert message to a Discord webhook channel.
-
-        Args:
-            message: Plain-text message content to deliver.
-            is_critical: Whether the alert represents a live trade execution.
-
-        Returns:
-            True if Discord accepted the webhook payload, False otherwise.
-        """
-        if not self._webhook_url:
-            return False
-
-        try:
-            with httpx.Client(timeout=self._timeout_seconds) as client:
-                response = client.post(
-                    self._webhook_url,
-                    json={"content": f"```text\n{message}\n```"},
-                )
-                response.raise_for_status()
-            return True
-        except httpx.HTTPError as exc:
-            logger.warning("Failed to deliver Discord webhook alert: %s", exc)
-            return False
-
-    def flush_pending_alerts(self) -> int:
-        """Return 0 as Discord webhooks do not buffer deferred alerts."""
-        return 0
-
-
 class MultiChannelNotificationService:
     """Composite notifier that broadcasts alerts across all configured channels.
 
@@ -288,11 +239,6 @@ def build_notifier_from_env() -> NotificationService:
             NtfyNotificationService(topic=ntfy_topic, access_token=ntfy_token)
         )
 
-    discord_webhook = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
-    if discord_webhook and not discord_webhook.startswith("your_"):
-        logger.info("Mobile Discord webhook notifications enabled")
-        channels.append(DiscordNotificationService(webhook_url=discord_webhook))
-
     if not channels:
         return NullNotificationService()
     return MultiChannelNotificationService(channels=channels)
@@ -310,7 +256,6 @@ def translate_exit_reason(reason: str) -> str:
     translations = {
         "TAKE_PROFIT": "Meta de ganancia cumplida con exito",
         "PARTIAL_TAKE_PROFIT": "Primera meta alcanzada (50% asegurado en efectivo)",
-        "PARTIAL_UNLOCK": "Liberacion parcial 50% para activar rotacion en otra moneda",
         "SMART_DCA": "Compra de refuerzo inteligente (promedio a la baja)",
         "STOP_LOSS": (
             "Tope maximo de perdida activado para proteger tu capital"
@@ -434,17 +379,6 @@ def format_execution_alert(
 
     pnl_cop = execution.realized_pnl_usdt * cop_per_usdt_rate
     sign = "+" if execution.realized_pnl_usdt >= 0 else ""
-
-    if "PARTIAL_UNLOCK" in execution.reason:
-        return (
-            f"[{mode_label}] LIBERACION PARCIAL DE {base_asset} (OPCION B)\n"
-            f"Se vendio el 50% de {base_asset} ({format_quantity(execution.quantity)} "
-            f"{base_asset}) a {format_price(execution.execution_price)} USDT.\n"
-            f"Efectivo libre disponible ahora: {available_cash_usdt:.2f} USDT "
-            f"(~{cash_cop:,.0f} COP).\n"
-            f"El otro 50% de {base_asset} sigue protegido esperando recuperacion, "
-            f"mientras el bot ya opera monedas fuertes como SOL y XRP con el efectivo."
-        )
 
     if "PARTIAL" in execution.reason:
         return (
@@ -655,76 +589,6 @@ def format_heartbeat_alert(
     )
 
 
-def format_market_intelligence_alert(report: MarketIntelligenceReport) -> str:
-    """Format a Spanish mobile alert describing BTC lock state and market research.
-
-    Args:
-        report: Latest MarketIntelligenceReport from MarketIntelligenceService.
-
-    Returns:
-        Clear multi-line Spanish notification explaining the market regime.
-    """
-    risk_labels = {
-        "PANIC": "PANICO EXTREMO",
-        "CAUTION": "PRECAUCION",
-        "NEUTRAL": "NEUTRAL",
-        "CONSTRUCTIVE": "CONSTRUCTIVO",
-    }
-    risk_text = risk_labels.get(report.risk_level.value, report.risk_level.value)
-    lock_line = (
-        "BLOQUEADO: El bot NO comprara Bitcoin (BTC) hasta ver estabilizacion."
-        if report.btc_lock_state.value == "LOCKED"
-        else "HABILITADO: Bitcoin (BTC) mostro estabilizacion y vuelve a operar."
-    )
-    fg_text = (
-        f"{report.fear_greed_value}/100"
-        if report.fear_greed_value is not None
-        else "No disponible"
-    )
-    mcap_text = (
-        f"{report.global_market_cap_change_24h_pct:+.2f}%"
-        if report.global_market_cap_change_24h_pct is not None
-        else "No disponible"
-    )
-    reasons_text = "; ".join(report.reasons)
-    total_tracked = len(report.locked_symbols) + len(report.unlocked_symbols)
-    universe_lock_line = ""
-    if total_tracked > 1:
-        open_names = ", ".join(
-            sym[:-4] if sym.endswith("USDT") else sym
-            for sym in report.unlocked_symbols
-        )
-        open_display = (
-            open_names
-            if open_names
-            else "En observacion (esperando 2da confirmacion)"
-        )
-        swing_names = ", ".join(
-            sym[:-4] if sym.endswith("USDT") else sym
-            for sym in report.swing_approved_symbols
-        )
-        swing_display = swing_names if swing_names else "Ninguna por ahora"
-        universe_lock_line = (
-            f"\nCandado 3 dias sin caidas (todas las monedas): "
-            f"{len(report.unlocked_symbols)}/{total_tracked} habilitadas "
-            f"({open_display})"
-            f"\nAprobadas para SWING alcista (EMA10+EMA20): "
-            f"{len(report.swing_approved_symbols)}/{total_tracked} ({swing_display})"
-        )
-    return (
-        "INVESTIGACION DEL MERCADO CRIPTO\n"
-        f"Estado de compras en BTC: {lock_line}\n"
-        f"Clima del mercado: {risk_text} | Fear & Greed: {fg_text}\n"
-        f"BTC hoy: {format_price(report.btc_price)} USDT "
-        f"(EMA10 diaria: {format_price(report.btc_daily_ema10)} USDT | "
-        f"24h: {report.btc_change_24h_pct:+.2f}%)\n"
-        f"Mercado global 24h: {mcap_text} | Monedas al alza: "
-        f"{report.universe_breadth_pct:.0f}%"
-        f"{universe_lock_line}\n"
-        f"Motivo: {reasons_text}"
-    )
-
-
 def format_startup_alert(
     mode: str,
     symbol: str,
@@ -754,32 +618,6 @@ def format_startup_alert(
         f"Moneda vigilada: {clean_symbol} (grafico de {interval})\n"
         "El bot ya esta analizando el mercado continuamente para encontrar "
         "las mejores oportunidades de ganancia."
-    )
-
-
-def format_rotation_alert(
-    old_symbol: str,
-    new_symbol: str,
-    interval: str,
-) -> str:
-    """Format market rotation notification into clear Spanish.
-
-    Args:
-        old_symbol: Previously monitored coin pair.
-        new_symbol: Newly selected coin pair with higher potential.
-        interval: Active candle timeframe.
-
-    Returns:
-        Clear explanation of why the monitored currency changed.
-    """
-    clean_old = old_symbol[:-4] if old_symbol.upper().endswith("USDT") else old_symbol
-    clean_new = new_symbol[:-4] if new_symbol.upper().endswith("USDT") else new_symbol
-    return (
-        "CAMBIO AUTOMATICO DE MONEDA VIGILADA\n"
-        f"El bot analizo el mercado y encontro que {clean_new} tiene una mejor "
-        f"oportunidad de ganancia que {clean_old}.\n"
-        f"A partir de este momento estara vigilando {clean_new} ({interval}) "
-        "para buscar la mejor entrada."
     )
 
 

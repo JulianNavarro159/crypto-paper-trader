@@ -502,10 +502,6 @@ class MarketIntelligenceService:
             self._cached_daily_by_symbol[upper_sym] = (now_mono, parsed)
         return parsed
 
-    async def _fetch_btc_daily_candles(self) -> list[Candle]:
-        """Fetch recent BTCUSDT daily candles using Binance multi-cluster failover."""
-        return await self._fetch_symbol_daily_candles("BTCUSDT", force=True)
-
     async def _fetch_fear_and_greed(self) -> int | None:
         """Fetch current Fear & Greed Index value from alternative.me."""
         if self._fear_greed_fetcher is not None:

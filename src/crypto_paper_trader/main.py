@@ -689,7 +689,6 @@ async def run_application(args: argparse.Namespace) -> None:
         if args.mode in ("realtime", "live")
         else []
     )
-    partial_sell_done_by_symbol: dict[str, bool] = {}
 
     if not existing_open_positions and live_client is not None:
         holdings = live_client.fetch_active_spot_holdings(config.universe.all_symbols)
@@ -701,7 +700,6 @@ async def run_application(args: argparse.Namespace) -> None:
         )
         for held_sym, held_qty, held_entry, has_partial_sell in holdings:
             upper_held = held_sym.upper()
-            partial_sell_done_by_symbol[upper_held] = has_partial_sell
             held_notional = round(held_qty * held_entry, 6)
             held_role = inferred_roles.get(upper_held, SlotRole.SCALP)
             held_target_profit = (
@@ -917,21 +915,6 @@ async def run_application(args: argparse.Namespace) -> None:
     )
     if latest_intel_report is not None:
         orchestrator.set_market_intelligence(latest_intel_report)
-    if (
-        args.mode == "live"
-        and live_client is not None
-        and config.risk.btc_unlock_mode == "PARTIAL_50"
-    ):
-        btc_pos = orchestrator._engine.get_open_position("BTCUSDT")
-        if (
-            btc_pos is not None
-            and not partial_sell_done_by_symbol.get("BTCUSDT", False)
-            and btc_pos.quantity >= 0.00025
-        ):
-            orchestrator._engine.execute_controlled_partial_unlock(
-                symbol="BTCUSDT",
-                fraction=0.50,
-            )
     if initial_qualified_symbols:
         orchestrator.set_qualified_symbols(initial_qualified_symbols)
     if initial_swing_candidates:
