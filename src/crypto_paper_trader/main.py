@@ -539,8 +539,12 @@ async def run_application(args: argparse.Namespace) -> None:
             swing_trailing_min_lock_profit_usdt=0.12,
             swing_early_breakeven_arm_ratio=0.012,
             enable_scalp_trailing_runner=True,
-            scalp_trailing_arm_ratio=0.0048,
-            scalp_trailing_pullback_ratio=0.0035,
+            scalp_trailing_arm_ratio=0.0075,
+            scalp_trailing_pullback_ratio=0.0045,
+            disable_early_scalp_signal_exit=True,
+            enable_drawdown_breakeven_shield_only=True,
+            enable_swing_uncapped_runner=True,
+            swing_uncapped_runner_pullback_ratio=0.006,
             swing_excluded_symbols=("BTCUSDT", "ETHUSDT", "LTCUSDT"),
             portfolio_entry_stagger_seconds=900.0,
             enable_anti_trap_24h_filter=True,
@@ -552,11 +556,11 @@ async def run_application(args: argparse.Namespace) -> None:
             panic_reserve_fear_greed_threshold=25,
             enable_drawdown_breakeven_escape=True,
             drawdown_escape_trigger_ratio=0.020,
-            max_loss_per_position_usdt=0.57,
-            max_loss_overrides_usdt=(("PEPEUSDT", 1.15),),
+            max_loss_per_position_usdt=0.38,
+            max_loss_overrides_usdt=(("PEPEUSDT", 0.80),),
             enable_adaptive_wide_stop_loss=True,
-            adaptive_wide_max_loss_usdt=1.15,
-            apply_max_loss_to_reconciled=True,
+            adaptive_wide_max_loss_usdt=0.80,
+            apply_max_loss_to_reconciled=False,
             stop_loss_cooldown_seconds=7200.0,
             recovery_target_prices=(),
             recovery_breakeven_arm_ratio=0.030,
@@ -1051,7 +1055,7 @@ async def run_application(args: argparse.Namespace) -> None:
                     )
                     orchestrator.set_adaptive_wide_stop_symbols(rescan_adaptive_wide)
                     logger.info(
-                        "ADAPTIVE WIDE STOP-LOSS (4000 COP) | symbols=%s",
+                        "ADAPTIVE WIDE STOP-LOSS (2800 COP) | symbols=%s",
                         sorted(rescan_adaptive_wide) or "NONE",
                     )
                     for sym_candles in universe_candles.values():

@@ -1326,6 +1326,42 @@ class PaperTradingEngine:
                         trail_floor,
                     )
 
+                trigger_low = pos.entry_price * (
+                    1.0 - self._risk_config.drawdown_escape_trigger_ratio
+                )
+                is_deep_recovery = (
+                    self._risk_config.enable_drawdown_breakeven_escape
+                    and 0.0 < new_trough <= trigger_low
+                )
+                shield_floor: float | None = None
+                shield_arm_price: float | None = None
+                if (
+                    self._risk_config.enable_drawdown_breakeven_shield_only
+                    and is_deep_recovery
+                ):
+                    shield_floor = self._compute_breakeven_floor_price(pos)
+                    shield_arm_price = round(shield_floor * 1.0015, 10)
+                    if new_peak >= shield_arm_price:
+                        effective_floor = max(effective_floor, shield_floor)
+
+                if (
+                    self._risk_config.enable_swing_uncapped_runner
+                    and new_peak >= effective_tp
+                ):
+                    uncapped_trail_floor = round(
+                        new_peak
+                        * (
+                            1.0
+                            - self._risk_config.swing_uncapped_runner_pullback_ratio
+                        ),
+                        10,
+                    )
+                    effective_floor = max(
+                        effective_floor,
+                        effective_tp,
+                        uncapped_trail_floor,
+                    )
+
                 if (
                     new_peak > pos.peak_price
                     or new_trough < base_trough
@@ -1342,11 +1378,28 @@ class PaperTradingEngine:
                     )
                     self._persist_position_update(pos)
 
-                if current_price >= effective_tp and current_price >= safety_floor:
+                if (
+                    not self._risk_config.enable_swing_uncapped_runner
+                    and current_price >= effective_tp
+                    and current_price >= safety_floor
+                ):
                     return self._close_active_position(
                         exit_price=current_price,
                         timestamp=timestamp,
                         reason=ExitReason.TAKE_PROFIT.value,
+                        symbol=pos.symbol,
+                    )
+
+                if (
+                    self._risk_config.enable_swing_uncapped_runner
+                    and new_peak >= effective_tp
+                    and current_price <= effective_floor
+                    and current_price >= safety_floor
+                ):
+                    return self._close_active_position(
+                        exit_price=current_price,
+                        timestamp=timestamp,
+                        reason=ExitReason.TRAILING_STOP.value,
                         symbol=pos.symbol,
                     )
 
@@ -1368,6 +1421,22 @@ class PaperTradingEngine:
                     and new_peak >= early_be_arm_price
                     and current_price <= effective_floor
                     and current_price >= safety_floor
+                ):
+                    return self._close_active_position(
+                        exit_price=current_price,
+                        timestamp=timestamp,
+                        reason=ExitReason.BREAKEVEN_RECOVERY.value,
+                        symbol=pos.symbol,
+                    )
+
+                if (
+                    self._risk_config.enable_drawdown_breakeven_shield_only
+                    and is_deep_recovery
+                    and shield_floor is not None
+                    and shield_arm_price is not None
+                    and new_peak >= shield_arm_price
+                    and current_price <= shield_floor
+                    and current_price >= pos.entry_price
                 ):
                     return self._close_active_position(
                         exit_price=current_price,
@@ -1410,6 +1479,24 @@ class PaperTradingEngine:
                 trail_floor = round(new_peak * (1.0 - pullback_ratio), 10)
                 effective_floor = max(effective_floor, safety_floor, trail_floor)
 
+            scalp_trigger_low = pos.entry_price * (
+                1.0 - self._risk_config.drawdown_escape_trigger_ratio
+            )
+            scalp_deep_recovery = (
+                self._risk_config.enable_drawdown_breakeven_escape
+                and 0.0 < new_trough <= scalp_trigger_low
+            )
+            scalp_shield_floor: float | None = None
+            scalp_shield_arm: float | None = None
+            if (
+                self._risk_config.enable_drawdown_breakeven_shield_only
+                and scalp_deep_recovery
+            ):
+                scalp_shield_floor = self._compute_breakeven_floor_price(pos)
+                scalp_shield_arm = round(scalp_shield_floor * 1.0015, 10)
+                if new_peak >= scalp_shield_arm:
+                    effective_floor = max(effective_floor, scalp_shield_floor)
+
             if (
                 new_peak > pos.peak_price
                 or new_trough < base_trough
@@ -1436,6 +1523,21 @@ class PaperTradingEngine:
                         reason=ExitReason.TRAILING_STOP.value,
                         symbol=pos.symbol,
                     )
+                if (
+                    self._risk_config.enable_drawdown_breakeven_shield_only
+                    and scalp_deep_recovery
+                    and scalp_shield_floor is not None
+                    and scalp_shield_arm is not None
+                    and new_peak >= scalp_shield_arm
+                    and current_price <= scalp_shield_floor
+                    and current_price >= pos.entry_price
+                ):
+                    return self._close_active_position(
+                        exit_price=current_price,
+                        timestamp=timestamp,
+                        reason=ExitReason.BREAKEVEN_RECOVERY.value,
+                        symbol=pos.symbol,
+                    )
                 if self._is_stale_for_breakeven_escape(pos, timestamp):
                     breakeven_floor = self._compute_breakeven_floor_price(pos)
                     if current_price >= breakeven_floor:
@@ -1446,6 +1548,22 @@ class PaperTradingEngine:
                             symbol=pos.symbol,
                         )
                 return None
+
+            if (
+                self._risk_config.enable_drawdown_breakeven_shield_only
+                and scalp_deep_recovery
+                and scalp_shield_floor is not None
+                and scalp_shield_arm is not None
+                and new_peak >= scalp_shield_arm
+                and current_price <= scalp_shield_floor
+                and current_price >= pos.entry_price
+            ):
+                return self._close_active_position(
+                    exit_price=current_price,
+                    timestamp=timestamp,
+                    reason=ExitReason.BREAKEVEN_RECOVERY.value,
+                    symbol=pos.symbol,
+                )
 
             if self._is_stale_for_breakeven_escape(pos, timestamp):
                 breakeven_floor = self._compute_breakeven_floor_price(pos)
@@ -1732,7 +1850,10 @@ class PaperTradingEngine:
                 )
                 if target_pos.slot_role == SlotRole.SWING:
                     effective_tp = max(target_pos.take_profit_price, role_take_profit)
-                    if signal.reference_price >= effective_tp:
+                    if (
+                        not self._risk_config.enable_swing_uncapped_runner
+                        and signal.reference_price >= effective_tp
+                    ):
                         return self._close_active_position(
                             exit_price=signal.reference_price,
                             timestamp=signal.evaluated_at,
@@ -1752,10 +1873,16 @@ class PaperTradingEngine:
                             target_pos, signal.evaluated_at
                         )
                         is_deep_recovery = 0.0 < target_pos.trough_price <= trigger_low
+                        allow_deep_exit = (
+                            is_deep_recovery
+                            and not (
+                                self._risk_config.enable_drawdown_breakeven_shield_only
+                            )
+                        )
                         breakeven_floor = self._compute_breakeven_floor_price(
                             target_pos
                         )
-                        if (is_stale or is_deep_recovery) and (
+                        if (is_stale or allow_deep_exit) and (
                             signal.reference_price >= breakeven_floor
                         ):
                             return self._close_active_position(
@@ -1788,7 +1915,14 @@ class PaperTradingEngine:
                         and signal.reference_price > target_pos.stop_loss_price
                     ):
                         return None
-                if signal.reference_price >= min_profitable_exit:
+                allow_early_signal_exit = not (
+                    self._risk_config.enable_no_loss_trailing_runner
+                    and self._risk_config.disable_early_scalp_signal_exit
+                )
+                if (
+                    allow_early_signal_exit
+                    and signal.reference_price >= min_profitable_exit
+                ):
                     return self._close_active_position(
                         exit_price=signal.reference_price,
                         timestamp=signal.evaluated_at,
@@ -1808,8 +1942,12 @@ class PaperTradingEngine:
                         target_pos, signal.evaluated_at
                     )
                     is_deep_recovery = 0.0 < target_pos.trough_price <= trigger_low
+                    allow_deep_exit = (
+                        is_deep_recovery
+                        and not self._risk_config.enable_drawdown_breakeven_shield_only
+                    )
                     breakeven_floor = self._compute_breakeven_floor_price(target_pos)
-                    if (is_stale or is_deep_recovery) and (
+                    if (is_stale or allow_deep_exit) and (
                         signal.reference_price >= breakeven_floor
                     ):
                         return self._close_active_position(

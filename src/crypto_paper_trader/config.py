@@ -209,6 +209,10 @@ class RiskConfig:
     enable_hot_coin_reinvestment: bool = False
     hot_coin_boost_multiplier: float = 1.12
     cold_coin_penalty_multiplier: float = 0.80
+    disable_early_scalp_signal_exit: bool = False
+    enable_drawdown_breakeven_shield_only: bool = False
+    enable_swing_uncapped_runner: bool = False
+    swing_uncapped_runner_pullback_ratio: float = 0.006
 
     @classmethod
     def spot_no_loss_micro_profit(
@@ -359,6 +363,10 @@ class RiskConfig:
         enable_hot_coin_reinvestment: bool = False,
         hot_coin_boost_multiplier: float = 1.12,
         cold_coin_penalty_multiplier: float = 0.80,
+        disable_early_scalp_signal_exit: bool = False,
+        enable_drawdown_breakeven_shield_only: bool = False,
+        enable_swing_uncapped_runner: bool = False,
+        swing_uncapped_runner_pullback_ratio: float = 0.006,
         full_reset_before_epoch_ms: int = 0,
         btc_buy_lock_mode: str = "AUTO",
         btc_lock_strict_mode: bool = False,
@@ -424,6 +432,14 @@ class RiskConfig:
             enable_hot_coin_reinvestment: Scale slot size by recent symbol win rate.
             hot_coin_boost_multiplier: Allocation multiplier for hot winning coins.
             cold_coin_penalty_multiplier: Allocation multiplier after a STOP_LOSS.
+            disable_early_scalp_signal_exit: Let Scalp trailing runner manage exits
+                instead of closing on early RSI/EMA reversal signals.
+            enable_drawdown_breakeven_shield_only: Convert drawdown recovery into
+                a zero-loss breakeven shield instead of closing immediately.
+            enable_swing_uncapped_runner: Keep Swing winners open past target
+                profit and trail with a tight pullback floor.
+            swing_uncapped_runner_pullback_ratio: Trailing pullback ratio once a
+                Swing position exceeds its target profit.
             full_reset_before_epoch_ms: Optional UTC cutoff for one-time reset.
             btc_buy_lock_mode: BTC stabilization lock mode (AUTO/FORCE_LOCK/FORCE_OPEN).
             btc_lock_strict_mode: Require daily EMA10 >= EMA20 to unlock buys.
@@ -493,6 +509,14 @@ class RiskConfig:
             enable_hot_coin_reinvestment=enable_hot_coin_reinvestment,
             hot_coin_boost_multiplier=hot_coin_boost_multiplier,
             cold_coin_penalty_multiplier=cold_coin_penalty_multiplier,
+            disable_early_scalp_signal_exit=disable_early_scalp_signal_exit,
+            enable_drawdown_breakeven_shield_only=(
+                enable_drawdown_breakeven_shield_only
+            ),
+            enable_swing_uncapped_runner=enable_swing_uncapped_runner,
+            swing_uncapped_runner_pullback_ratio=(
+                swing_uncapped_runner_pullback_ratio
+            ),
         )
 
 

@@ -5595,3 +5595,308 @@ def test_snapshot_throttling_and_in_memory_hot_coin_cache() -> None:
             ) == pytest.approx(1.12)
         finally:
             ledger.close()
+
+
+def test_scalp_disables_early_signal_exit_and_captures_trailing_runner() -> None:
+    """Verify SCALP ignores early SELL signal and captures larger trailing gain."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        ledger = LedgerRepository(db_path=Path(temp_dir) / "pillar1.db")
+        try:
+            risk_cfg = RiskConfig.spot_dual_scalp_and_swing(
+                scalp_target_net_profit_usdt=0.030,
+                swing_slot_count=0,
+                enable_scalp_trailing_runner=True,
+                scalp_trailing_arm_ratio=0.0075,
+                scalp_trailing_pullback_ratio=0.0045,
+                disable_early_scalp_signal_exit=True,
+            )
+            engine = PaperTradingEngine(
+                capital_config=CapitalConfig(
+                    initial_capital_cop=90_000.0, cop_per_usdt_rate=3_485.0
+                ),
+                exchange_config=ExchangeConfig(symbol="SOLUSDT", taker_fee_rate=0.001),
+                risk_config=risk_cfg,
+                ledger=ledger,
+            )
+            t0 = datetime(2026, 12, 31, 13, 0, tzinfo=timezone.utc)
+            buy_sig = MarketSignal(
+                symbol="SOLUSDT",
+                evaluated_at=t0,
+                signal_type=SignalType.BUY,
+                reference_price=100.0,
+                stop_loss_price=99.0,
+                take_profit_price=101.0,
+                atr_value=0.4,
+                rsi_value=42.0,
+                fast_ema=100.1,
+                slow_ema=99.9,
+            )
+            assert engine.process_signal(buy_sig) is not None
+
+            early_sell_sig = MarketSignal(
+                symbol="SOLUSDT",
+                evaluated_at=t0 + timedelta(minutes=15),
+                signal_type=SignalType.SELL,
+                reference_price=100.65,
+                stop_loss_price=99.0,
+                take_profit_price=101.0,
+                atr_value=0.4,
+                rsi_value=54.0,
+                fast_ema=100.5,
+                slow_ema=100.3,
+            )
+            assert engine.process_signal(early_sell_sig) is None
+            assert engine.has_position("SOLUSDT") is True
+
+            assert (
+                engine.evaluate_protective_exits(
+                    current_price=102.0,
+                    timestamp=t0 + timedelta(minutes=30),
+                    symbol="SOLUSDT",
+                )
+                is None
+            )
+            closed = engine.evaluate_protective_exits(
+                current_price=101.50,
+                timestamp=t0 + timedelta(minutes=45),
+                symbol="SOLUSDT",
+            )
+            assert closed is not None
+            assert closed.reason == ExitReason.TRAILING_STOP.value
+            assert closed.realized_pnl_usdt > 0.08
+        finally:
+            ledger.close()
+
+
+def test_drawdown_breakeven_shield_only_holds_rebound_and_protects_pullback() -> None:
+    """Verify -2% dip rebound arms breakeven shield instead of closing at +0.01."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        ledger = LedgerRepository(db_path=Path(temp_dir) / "pillar2.db")
+        try:
+            risk_cfg = RiskConfig.spot_dual_scalp_and_swing(
+                scalp_target_net_profit_usdt=0.030,
+                swing_slot_count=0,
+                enable_scalp_trailing_runner=True,
+                scalp_trailing_arm_ratio=0.0075,
+                scalp_trailing_pullback_ratio=0.0045,
+                disable_early_scalp_signal_exit=True,
+                enable_drawdown_breakeven_escape=True,
+                drawdown_escape_trigger_ratio=0.020,
+                enable_drawdown_breakeven_shield_only=True,
+            )
+            engine = PaperTradingEngine(
+                capital_config=CapitalConfig(
+                    initial_capital_cop=90_000.0, cop_per_usdt_rate=3_485.0
+                ),
+                exchange_config=ExchangeConfig(symbol="SOLUSDT", taker_fee_rate=0.001),
+                risk_config=risk_cfg,
+                ledger=ledger,
+            )
+            t0 = datetime(2026, 12, 31, 13, 0, tzinfo=timezone.utc)
+            buy_sig = MarketSignal(
+                symbol="SOLUSDT",
+                evaluated_at=t0,
+                signal_type=SignalType.BUY,
+                reference_price=100.0,
+                stop_loss_price=99.0,
+                take_profit_price=101.0,
+                atr_value=0.4,
+                rsi_value=42.0,
+                fast_ema=100.1,
+                slow_ema=99.9,
+            )
+            assert engine.process_signal(buy_sig) is not None
+
+            assert (
+                engine.evaluate_protective_exits(
+                    current_price=97.5,
+                    timestamp=t0 + timedelta(minutes=15),
+                    symbol="SOLUSDT",
+                )
+                is None
+            )
+
+            rebound_sell_sig = MarketSignal(
+                symbol="SOLUSDT",
+                evaluated_at=t0 + timedelta(minutes=30),
+                signal_type=SignalType.SELL,
+                reference_price=100.30,
+                stop_loss_price=99.0,
+                take_profit_price=101.0,
+                atr_value=0.4,
+                rsi_value=55.0,
+                fast_ema=100.2,
+                slow_ema=100.0,
+            )
+            assert engine.process_signal(rebound_sell_sig) is None
+            assert engine.has_position("SOLUSDT") is True
+
+            assert (
+                engine.evaluate_protective_exits(
+                    current_price=100.45,
+                    timestamp=t0 + timedelta(minutes=45),
+                    symbol="SOLUSDT",
+                )
+                is None
+            )
+            pos_after_rebound = engine.get_open_position("SOLUSDT")
+            assert pos_after_rebound is not None
+            be_floor = engine._compute_breakeven_floor_price(pos_after_rebound)
+            shield_exit = engine.evaluate_protective_exits(
+                current_price=be_floor,
+                timestamp=t0 + timedelta(minutes=60),
+                symbol="SOLUSDT",
+            )
+            assert shield_exit is not None
+            assert shield_exit.reason == ExitReason.BREAKEVEN_RECOVERY.value
+            assert shield_exit.realized_pnl_usdt >= 0.0
+        finally:
+            ledger.close()
+
+
+def test_swing_uncapped_runner_locks_tp_floor_and_trails_rally() -> None:
+    """Verify SWING uncapped runner locks target profit floor and trails +5% rally."""
+    from crypto_paper_trader.domain import SlotRole
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        ledger = LedgerRepository(db_path=Path(temp_dir) / "pillar3.db")
+        try:
+            risk_cfg = RiskConfig.spot_dual_scalp_and_swing(
+                swing_target_net_profit_usdt=0.29,
+                swing_slot_count=1,
+                enable_swing_uncapped_runner=True,
+                swing_uncapped_runner_pullback_ratio=0.006,
+            )
+            engine = PaperTradingEngine(
+                capital_config=CapitalConfig(
+                    initial_capital_cop=90_000.0, cop_per_usdt_rate=3_485.0
+                ),
+                exchange_config=ExchangeConfig(symbol="NEARUSDT", taker_fee_rate=0.001),
+                risk_config=risk_cfg,
+                ledger=ledger,
+            )
+            engine.set_swing_candidate_symbols({"NEARUSDT"})
+            t0 = datetime(2026, 12, 31, 13, 0, tzinfo=timezone.utc)
+            buy_sig = MarketSignal(
+                symbol="NEARUSDT",
+                evaluated_at=t0,
+                signal_type=SignalType.BUY,
+                reference_price=10.0,
+                stop_loss_price=9.5,
+                take_profit_price=10.4,
+                atr_value=0.1,
+                rsi_value=44.0,
+                fast_ema=10.05,
+                slow_ema=9.95,
+            )
+            opened = engine.process_signal(buy_sig)
+            assert opened is not None
+            pos = engine.get_open_position("NEARUSDT")
+            assert pos is not None
+            assert pos.slot_role == SlotRole.SWING
+
+            assert (
+                engine.evaluate_protective_exits(
+                    current_price=pos.take_profit_price * 1.002,
+                    timestamp=t0 + timedelta(minutes=15),
+                    symbol="NEARUSDT",
+                )
+                is None
+            )
+            assert (
+                engine.evaluate_protective_exits(
+                    current_price=10.50,
+                    timestamp=t0 + timedelta(minutes=30),
+                    symbol="NEARUSDT",
+                )
+                is None
+            )
+            closed = engine.evaluate_protective_exits(
+                current_price=10.42,
+                timestamp=t0 + timedelta(minutes=45),
+                symbol="NEARUSDT",
+            )
+            assert closed is not None
+            assert closed.reason == ExitReason.TRAILING_STOP.value
+            assert closed.realized_pnl_usdt > 0.40
+        finally:
+            ledger.close()
+
+
+def test_tighter_stop_loss_applies_to_new_buys_only_not_reconciled() -> None:
+    """Verify 0.38 USDT stop protects new buys without liquidating reconciled coins."""
+    from crypto_paper_trader.domain import Position, SlotRole
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        ledger = LedgerRepository(db_path=Path(temp_dir) / "pillar4.db")
+        try:
+            t0 = datetime(2026, 12, 31, 13, 0, tzinfo=timezone.utc)
+            reconciled_pepe = Position(
+                position_id="reconciled-pepeusdt",
+                symbol="PEPEUSDT",
+                opened_at=t0 - timedelta(hours=12),
+                entry_price=0.00000416,
+                quantity=1_575_346.0,
+                notional_usdt=6.5534,
+                entry_fee_usdt=0.0065,
+                stop_loss_price=0.00000420,
+                take_profit_price=0.00000425,
+                peak_price=0.00000416,
+                slot_role=SlotRole.SCALP,
+                target_net_profit_usdt=0.030,
+                trough_price=0.00000375,
+            )
+            ledger.save_open_position_for_symbol(reconciled_pepe)
+
+            risk_cfg = RiskConfig.spot_dual_scalp_and_swing(
+                max_concurrent_positions=3,
+                swing_slot_count=0,
+                max_loss_per_position_usdt=0.38,
+                max_loss_overrides_usdt=(("PEPEUSDT", 0.80),),
+                apply_max_loss_to_reconciled=False,
+                max_loss_notional_cap_ratio=0.08,
+            )
+            engine = PaperTradingEngine(
+                capital_config=CapitalConfig(
+                    initial_capital_cop=90_000.0, cop_per_usdt_rate=3_485.0
+                ),
+                exchange_config=ExchangeConfig(symbol="SOLUSDT", taker_fee_rate=0.001),
+                risk_config=risk_cfg,
+                ledger=ledger,
+            )
+            assert (
+                engine.evaluate_protective_exits(
+                    current_price=0.00000375,
+                    timestamp=t0,
+                    symbol="PEPEUSDT",
+                )
+                is None
+            )
+            assert engine.has_position("PEPEUSDT") is True
+
+            buy_sol = MarketSignal(
+                symbol="SOLUSDT",
+                evaluated_at=t0 + timedelta(minutes=5),
+                signal_type=SignalType.BUY,
+                reference_price=100.0,
+                stop_loss_price=99.0,
+                take_profit_price=101.0,
+                atr_value=0.4,
+                rsi_value=44.0,
+                fast_ema=100.1,
+                slow_ema=99.9,
+            )
+            assert engine.process_signal(buy_sol) is not None
+            sol_pos = engine.get_open_position("SOLUSDT")
+            assert sol_pos is not None
+            assert sol_pos.max_loss_usdt == pytest.approx(0.38)
+
+            stopped = engine.evaluate_protective_exits(
+                current_price=92.0,
+                timestamp=t0 + timedelta(minutes=20),
+                symbol="SOLUSDT",
+            )
+            assert stopped is not None
+            assert stopped.reason == ExitReason.STOP_LOSS.value
+        finally:
+            ledger.close()
